@@ -1,0 +1,63 @@
+qwengine
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes or is derived from the following third-party work:
+
+encoding_qwen4.py
+  Vendored unchanged (line endings only) from https://huggingface.co/Qwen/Qwen4-35B-A3B
+  Copyright the Qwen Team. Apache License 2.0.
+
+ref.py
+  Restates the model math of transformers' qwen4_moe modeling code (https://github.com/huggingface/transformers).
+  Copyright The Qwen Team and The HuggingFace Inc. team. Apache License 2.0.
+
+oracle/prompts.py
+  The tokenizer pre-tokenization pattern and special-token layout follow tokenization_qwen4.py from
+  https://huggingface.co/Qwen/Qwen4-35B-A3B. Copyright the Qwen Team. Apache License 2.0.
+
+tests/test_ref.py
+  The chunked gated delta rule follows transformers' torch_chunk_gated_delta_rule (Apache License 2.0) and
+  flash-linear-attention's chunk kernels (https://github.com/fla-org/flash-linear-attention, MIT License,
+  Copyright Songlin Yang, Yu Zhang).
+
+chat.py, grammar.py
+  chat.Tok builds the tokenizer as tokenization_qwen4.py does (tiktoken ranks, pre-tokenizer pattern, special-token
+  layout); grammar.compiler hands xgrammar the raw token bytes as its init_xgrammar does; chat._schema_type /
+  decode_value follow qwen4_detector.py's tool-call value decoding. All from https://huggingface.co/Qwen/Qwen4-35B-A3B.
+  Copyright the Qwen Team. Apache License 2.0.
+
+server.py, chat.py (EncCache, Parser, Stop), grammar.py, kvpool.py, tests/test_{api,sched,batch_sched,grammar,chat,
+kvpool,timings}.py
+  Adapted from inkgine, the same authors' earlier inference engine. Apache License 2.0.
+
+kernels/deltanet.py
+  The chunked prefill follows flash-linear-attention's chunk_gated_delta_rule (its WY-form decomposition into kkt,
+  triangular solve, recompute_w_u, fwd_h and fwd_o kernels; https://github.com/fla-org/flash-linear-attention).
+  Copyright (c) 2023-2025 Songlin Yang, Yu Zhang. MIT License.
+
+kernels/moe.py, kernels/fp8.py, kernels/common.py, tests/compile_sm120.py
+  The expert block tables (moe.blocks), the e2m1 decode, the per-row FP8 weight quantization, the interpreter
+  rounding workarounds and the offline sm_120 compile check are adapted from inkgine. Apache License 2.0.
+
+model.py
+  Restates ref.py's (i.e. transformers' qwen4_moe) model math over carried state; its chunked gated delta rule
+  follows transformers' torch_chunk_gated_delta_rule (Apache License 2.0) and flash-linear-attention's chunk kernels
+  (https://github.com/fla-org/flash-linear-attention, MIT License, Copyright Songlin Yang, Yu Zhang); the sampler and
+  the 4-bit K/V format follow inkgine (same authors, Apache License 2.0).
+
+engine.py
+  Adapted from inkgine's engine.py (same authors, Apache License 2.0): Request / step API, logit processors, logprob
+  entries, feed / stop handling.
+
+vision_pre.py
+  Restates the preprocessing of transformers' Qwen2VLImageProcessor and image_transforms.convert_to_rgb
+  (https://github.com/huggingface/transformers, Copyright The Qwen team, Alibaba Group and the HuggingFace Inc. team,
+  Apache License 2.0) and the resize path of torchvision's resize_image (https://github.com/pytorch/vision,
+  BSD 3-Clause License, Copyright Soumith Chintala).
+
+dflash2.py, spec.py, tests/test_dflash2.py
+  The DFlash2 drafter restates SGLang's DFlash2 draft model and speculative worker (https://github.com/sgl-project/sglang,
+  python/sglang/srt/models/dflash.py and speculative/dflash_worker_v2.py at commit c19e9c7d; Copyright the SGLang Team,
+  Apache License 2.0); tests/test_dflash2.py copies its _grouped_conv, _score_edges and CandidateSelector.sample_path as
+  the reference. spec.py's Lookup, Copy, Gate and accept() are adapted from inkgine (same authors,
+  Apache License 2.0); the Gate's feature follows SGLang's online_acceptance_estimator.py.

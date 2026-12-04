@@ -1,0 +1,36 @@
+# Example compose service. Build first, from the repo root:  docker build -t qwengine -f deploy/Dockerfile deploy
+# Run from the repo root:  MODEL_DIR=... docker compose -f deploy/compose.example.yaml up -d
+# Paths resolve against this file's dir. MODEL_DIR = the Qwen4-35B-A3B NVFP4 checkpoint. Optional: EDIT_DIR holding
+# edit.pt (then set QWEN_EDIT=/models/edit/edit.pt) and DFLASH2_DIR (the drafter). The other QW_* settings are read
+# at the top of server.py, engine.py, kvpool.py and model.py.
+services:
+  qwengine:
+    image: qwengine
+    gpus: all
+    user: "${UID:-1000}:${GID:-1000}"
+    ports: ["127.0.0.1:30000:30000"]
+    environment:
+      QW_HOST: 0.0.0.0          # inside the container; the host side is published on 127.0.0.1 only
+      QW_PORT: "30000"
+      QW_MODEL: /models/qwen4
+      QWEN_EDIT: ${QWEN_EDIT:-}  # empty = stock weights
+      QW_DFLASH2: /models/dflash2
+      QW_CACHE_DIR: /qwcache
+      QW_CACHE_GB: "200"
+      QW_CACHE_MIN_FREE_GB: "100"
+      QW_MAX_CTX: "1048576"
+      HOME: /cache/home          # Triton/zig JIT caches persist across restarts
+      XDG_CACHE_HOME: /cache
+      TRITON_CACHE_DIR: /cache/triton
+    volumes:
+      - ..:/app:ro
+      - ${MODEL_DIR:?set MODEL_DIR}:/models/qwen4:ro
+      - ${EDIT_DIR:-./no-edit}:/models/edit:ro
+      - ${DFLASH2_DIR:-./no-dflash2}:/models/dflash2:ro
+      - ./qwcache:/qwcache
+      - ./jit-cache:/cache
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request as u; assert json.load(u.urlopen('http://127.0.0.1:30000/health', timeout=5))['ok']"]
+      interval: 15s
+      start_period: 900s
+    restart: unless-stopped

@@ -1,0 +1,115 @@
+"""kernels/moe.py and kernels/fp8.py vs the fp32 math of ref.py (Triton interpreter)."""
+import torch
+import torch.nn.functional as F
+
+from test_k_common import activations, checkpoint, noise, rel
+from kernels import fp8, moe
+import ref
+
+
+def test_fp8_gemm_matches_dequantized_math():
+    torch.manual_seed(0)
+    for T, N, K in ((1, 40, 512), (37, 72, 256), (130, 136, 128)):
+        x = torch.randn(T, K).bfloat16()
+        w = torch.randn(N, K) * 0.05
+        q, s = fp8.quant_w(w)
+        want = x.float() @ (q.float() * s[:, None]).T
+        y = fp8.gemm(x, q, s, out=torch.empty(T, N))
+        assert rel(y, want) < 1e-6, (T, rel(y, want))
+        assert torch.equal(fp8.gemm(x, q, s), y.bfloat16())  # bf16 out = the fp32 result rounded once
+        wb = w.bfloat16()
+        assert rel(fp8.gemm(x, wb, out=torch.empty(T, N)), x.float() @ wb.float().T) < 1e-6
+        # informational: the weight rounding itself, vs the self-noise of the bf16 inputs
+        q_err, base = rel(want, x.float() @ w.T), noise(lambda a: a @ w.T, x.float())
+        assert q_err < 0.04 and base < 0.01
+
+
+def random_nvfp4(rows, cols, gen):
+    w = torch.randint(0, 256, (rows, cols // 2), dtype=torch.uint8, generator=gen)
+    s = (torch.rand(rows, cols // 16, generator=gen) * 0.02 + 0.001).to(torch.float8_e4m3fn)
+    return w, s
+
+
+def fake_experts(gen):
+    """Random weights in the stacked layout, for a few experts only (the rest zero: never routed)."""
+    W = {'w13': torch.zeros(moe.E, 1024, 1024, dtype=torch.uint8),
+         's13': torch.zeros(moe.E, 1024, 128).to(torch.float8_e4m3fn),
+         'g13': torch.rand(moe.E, 2, generator=gen) + 0.5, 'w2': torch.zeros(moe.E, 2048, 256, dtype=torch.uint8),
+         's2': torch.zeros(moe.E, 2048, 32).to(torch.float8_e4m3fn), 'g2': torch.rand(moe.E, generator=gen) + 0.5}
+    for e in range(0, moe.E, 23):
+        W['w13'][e], W['s13'][e] = random_nvfp4(1024, 2048, gen)
+        W['w2'][e], W['s2'][e] = random_nvfp4(2048, 512, gen)
+    return W
+
+
+def dequant(w, s, g):
+    codes = torch.stack([w & 15, w >> 4], -1).flatten(-2).long()
+    return ref.E2M1[codes] * s.float().repeat_interleave(16, -1) * g
+
+
+def moe_ref(x, idx, wts, W, act_bf16=False):
+    """fp32 math of ref.moe's routed part; act_bf16 rounds SiLU(gate) * up to bf16 as the kernel stores it."""
+    out = torch.zeros(x.shape[0], 2048)
+    for t in range(x.shape[0]):
+        for k in range(8):
+            e = int(idx[t, k])
+            gate = dequant(W['w13'][e, :512], W['s13'][e, :512], W['g13'][e, 0])
+            up = dequant(W['w13'][e, 512:], W['s13'][e, 512:], W['g13'][e, 1])
+            down = dequant(W['w2'][e], W['s2'][e], W['g2'][e])
+            h = x[t].float()
+            act = F.silu(h @ gate.T) * (h @ up.T)
+            out[t] += wts[t, k] * ((act.bfloat16().float() if act_bf16 else act) @ down.T)
+    return out
+
+
+def check(name, got, x, idx, wts, W, want=None):
+    """Exact vs the same math with the kernel's one extra rounding (act in bf16); vs fp32 within 2x the self-noise."""
+    want = moe_ref(x, idx, wts, W) if want is None else want
+    exact = rel(got, moe_ref(x, idx, wts, W, act_bf16=True))
+    base = noise(lambda a: moe_ref(a, idx, wts, W), x.float())
+    print(f'{name}: rel vs fp32 {rel(got, want):.2e}, 1-ulp noise {base:.2e}, vs bf16-act math {exact:.2e}')
+    assert exact < 1e-4 and rel(got, want) < 2 * base  # exact: a few act elements round the other way
+
+
+def test_moe_random_weights_decode_and_prefill_tiles():
+    gen = torch.Generator().manual_seed(0)
+    W = fake_experts(gen)
+    used = torch.arange(0, moe.E, 23)
+    for T in (1, 3, 9):  # P = 8, 24 (BM 16), 72 (BM 64)
+        x = (torch.randn(T, 2048, generator=gen) * 0.5).bfloat16()
+        idx = torch.stack([used[torch.randperm(len(used), generator=gen)[:8]] for _ in range(T)])
+        if T == 9:
+            idx[:, 0] = used[0]  # one expert shared by all tokens (a multi-row block)
+        wts = torch.rand(T, 8, generator=gen)
+        wts /= wts.sum(-1, keepdim=True)
+        check(f'moe random T={T}', moe.moe(x, idx, wts, W), x, idx, wts, W)
+
+
+def test_moe_real_layer():
+    ck = checkpoint()
+    cap = activations()
+    L = 3
+    x = cap[f'moe{L}'][:4].bfloat16()
+    W = moe.stack(ck.raw, L)
+    gate = ck.f32(f'{ref.LM}layers.{L}.mlp.gate.weight')
+    wts, idx = (x.float() @ gate.T).softmax(-1).topk(8, -1)
+    wts = wts / wts.sum(-1, keepdim=True)
+    want = torch.zeros(len(x), 2048)
+    for t in range(len(x)):
+        for k in range(8):
+            g, u, d = ck.expert(L, int(idx[t, k]))
+            want[t] += wts[t, k] * ((F.silu(x[t].float() @ g.T) * (x[t].float() @ u.T)) @ d.T)
+    check(f'moe real layer {L}', moe.moe(x, idx, wts, W), x, idx, wts, W, want)
+
+
+def test_route_matches_torch_topk_softmax():
+    torch.manual_seed(0)
+    for T in (1, 4, 37):
+        lg = torch.randn(T, 256)
+        idx, wts = moe.route(lg)
+        val, want = lg.topk(8, -1)
+        assert torch.equal(idx.long(), want)
+        assert torch.allclose(wts, val.softmax(-1), atol=1e-6)
+    lg = torch.zeros(1, 256)
+    lg[0, [7, 3, 200]] = 1.0
+    assert moe.route(lg)[0][0, :4].tolist() == [3, 7, 200, 0]  # ties: lower expert first

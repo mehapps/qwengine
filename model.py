@@ -1,0 +1,929 @@
+"""The engine's Qwen4-35B-A3B forward: one sequence, a chunk of T tokens at a time, over its recurrent state (Seq) and
+its page-table row into the 4-bit KV pool (kvpool.PAGE_LAYOUT). The math is ref.py's (the oracle; read it first),
+restated over carried state: conv histories, DeltaNet states, the PLE n-gram context and conv history, the indexer's
+unfinished group, KV and indexer keys in the pool. Phase 3 batches several sequences through the same ops.
+
+Weights (ARCHITECTURE §3-4, §7): routed experts stay packed NVFP4 (mmap views on CPU, stacked on the GPU); dense
+projections, shared experts, hyper-connection mixes and lm_head become FP8 e4m3 with a per-row scale at load (QW_FP8=0
+keeps them BF16, for the per-conversion KL gate); routers, norms, PLE projections, indexer, inject weights stay BF16;
+the token embedding and the PLE n-gram table stay on the host as mmap views of the checkpoint (§14.1: the CPU gathers
+PLE rows; `ple_rows` is the one function a pinned-memory GPU gather would replace). MTP is not loaded. QWEN_EDIT
+applies ref.edited's output projection y - s B (B^T y) after each edited writer.
+
+Two paths over the same math. Torch (`core`, ops in OPS: fp32, runs on CPU; each op's docstring is the contract the
+kernel matches) and, on CUDA (or the Triton interpreter), the kernels of kernels/ (`_k_core`): bf16 activations, fp32
+residual, hyper-connection write-backs fused into the next mix. The kernel path runs prefill one sequence at a time and
+decode batched over slots (Decoder: one CUDA graph per batch size, indexer scan bucket and sampler variant; the only
+host step is reading the sampled tokens and fetching their embedding and PLE rows, see Decoder).
+Indexer and attention: every query attends to the top budget/4 finished 4-token groups by indexer score (FP8 group keys
+read back from the pool) plus its unfinished tail group, as ref.indexer; K/V are always read back from the 4-bit pool,
+so a prompt gives the same result however it is chunked.
+"""
+import math
+import os
+from types import SimpleNamespace
+
+import torch
+import torch.nn.functional as F
+
+import ref
+from kvpool import GROUP, IK_FMT, KV_FMT, KV_GS, KV_ROT, PAGE, PAGE_LAYOUT, QSA, hadamard
+
+HID, HC, VOCAB, EOS, IMAGE_PAD = ref.HIDDEN, ref.HC, ref.VOCAB, ref.EOS, ref.IMAGE_PAD
+LM = ref.LM
+F8 = torch.float8_e4m3fn
+BUDGET = 2048  # tokens each query attends to besides its tail group (top 512 groups)
+FP8_DENSE = os.environ.get('QW_FP8', '1') != '0'
+GRAPH = os.environ.get('QW_GRAPH', '1') != '0'  # 0: decode runs eager (debugging)
+# K/V of the last QW_KV_BF16_WINDOW positions before each query read from a per-sequence bf16 ring instead of the 4-bit
+# pool (torch path only; 0 = off). The ring holds window + one prefill chunk (QW_CHUNK) positions: ~20 KB per position.
+KV_WINDOW = int(os.environ.get('QW_KV_BF16_WINDOW', 0))
+RING = KV_WINDOW + int(os.environ.get('QW_CHUNK', 4096)) if KV_WINDOW else 0
+ROT = {n: KV_ROT if KV_FMT[n] == 'int4' else 0 for n in 'kv'}  # Hadamard block of the stored K / V (kvpool QW_KV_ROT)
+# dense weights that run as FP8 per-row (§7); every other matrix stays BF16
+FP8_NAMES = ('linear_attn.in_proj_qkv.', 'linear_attn.in_proj_z.', 'linear_attn.out_proj.', 'linear_attn.in_proj_a.',
+             'linear_attn.in_proj_b.', 'self_attn.q_proj.', 'self_attn.k_proj.', 'self_attn.v_proj.',
+             'self_attn.o_proj.', 'shared_expert.gate_proj.', 'shared_expert.up_proj.', 'shared_expert.down_proj.',
+             'input_mix_weight_down.', 'input_mix_weight_up.', 'lm_head.')
+E2M1 = ref.E2M1
+
+rms_norm, l2norm, apply_rope, layer_norm = ref.rms_norm, ref.l2norm, ref.apply_rope, ref.layer_norm
+
+
+def dn_index(layer):  # DeltaNet state slot of a linear layer
+    return layer - layer // 4
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# weights
+
+class Lin:
+    """A dense weight [out, in]: FP8 e4m3 codes q + per-row fp32 scale s, or BF16 w (q None)."""
+
+    def __init__(self, w, dev, fp8):
+        self.q = self.s = None
+        if not fp8:
+            self.w = w.to(dev)
+            return
+        q, s = [], []
+        for i in range(0, len(w), 16384):  # row blocks: lm_head would be a 2 GB fp32 temp at once
+            b = w[i:i + 16384].float()
+            sb = b.abs().amax(1).clamp_min(1e-30) / 448
+            q.append((b / sb[:, None]).to(F8))
+            s.append(sb)
+        self.q, self.s, self.w = torch.cat(q).to(dev), torch.cat(s).to(dev), None
+
+    def __len__(self):
+        return len(self.w if self.q is None else self.q)
+
+
+class Experts:
+    """One layer's 256 routed NVFP4 experts: per projection the packed e2m1 codes [E, out, in/2], e4m3 scales per 16
+    [E, out, in/16] and the fp32 global scale [E]. CPU: lists of mmap views (nothing copied); GPU: stacked tensors.
+    With the MoE kernel (kmoe: kernels/moe.py) only its stacked layout `k` is kept."""
+
+    def __init__(self, ck, layer, dev, kmoe=None):
+        p = f'{LM}layers.{layer}.mlp.experts'
+        self.stacked, self.w, self.k = dev.type != 'cpu', {}, None
+        if kmoe is not None:
+            self.k = {n: t.to(dev) for n, t in kmoe.stack(ck.raw, layer, LM).items()}
+            return
+        for n in ('gate_proj', 'up_proj', 'down_proj'):
+            codes = [ck.raw(f'{p}.{e}.{n}.weight') for e in range(256)]
+            scale = [ck.raw(f'{p}.{e}.{n}.weight_scale') for e in range(256)]
+            if self.stacked:
+                codes, scale = torch.stack(codes).to(dev), torch.stack(scale).to(dev)
+            g = torch.stack([ck.raw(f'{p}.{e}.{n}.weight_scale_2').float() for e in range(256)]).to(dev)
+            self.w[n] = (codes, scale, g)
+        self.e2m1 = E2M1.to(dev)
+
+    def deq(self, n, e):
+        """fp32 weights of expert e (an int) or experts e (an int64 tensor -> [len(e), out, in])."""
+        codes, scale, g = self.w[n]
+        if not torch.is_tensor(e):
+            codes, scale, g = codes[e], scale[e], g[e]
+        else:
+            if self.stacked:
+                codes, scale = codes[e], scale[e]
+            else:
+                codes, scale = (torch.stack([x[i] for i in e.tolist()]) for x in (codes, scale))
+            g = g[e][:, None, None]
+        c = torch.stack([codes & 15, codes >> 4], -1).flatten(-2).long()
+        return self.e2m1[c] * scale.float().repeat_interleave(16, -1) * g
+
+
+def load_layer(ck, layer, dev, edit):
+    """Layer weights keyed as in ref.load_layer: matrices as Lin, small tensors fp32, edits under 'edit/<name>'."""
+    p = f'{LM}layers.{layer}.'
+    W = {}
+    for n in ck.loc:
+        if not n.startswith(p) or '.mlp.experts.' in n or 'ngram_embedding' in n:
+            continue
+        k, t = n[len(p):], ck.raw(n)
+        if not t.is_floating_point():
+            W[k] = t.clone().to(dev)
+        elif t.dim() == 2:
+            W[k] = Lin(t, dev, FP8_DENSE and any(f in k for f in FP8_NAMES))
+        else:
+            W[k] = t.float().to(dev)
+    for n, e in edit.items():
+        if n.startswith(p):
+            # edit.pt stores B as transposed views (stride (1, 2048)); common.edit reads it row-major
+            W['edit/' + n[len(p):]] = {'B': e['B'].float().contiguous().to(dev), 's': float(e['s'])}
+    return W
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# ops: torch fallbacks (the contract for kernels.<name>)
+
+OPS = {}
+
+
+def op(fn):
+    OPS[fn.__name__] = fn
+    return fn
+
+
+def use_kernels(dev):
+    """The phase-2a kernels (kernels/, each module's docstring is its API) on CUDA, or on CPU under the Triton
+    interpreter (TRITON_INTERPRET=1, tests); QW_KERNELS=0 keeps torch. Model then runs _k_core (the state layout
+    changes with it: Seq(kern=True)). -> namespace of the modules, or None."""
+    if os.environ.get('QW_KERNELS', '1') == '0' or (dev.type != 'cuda' and os.environ.get('TRITON_INTERPRET') != '1'):
+        return None
+    try:
+        from kernels import common, deltanet, fp8, hc, moe, ple, qsa, sample
+    except ImportError:
+        return None
+    return SimpleNamespace(common=common, deltanet=deltanet, fp8=fp8, hc=hc, moe=moe, ple=ple, qsa=qsa, sample=sample)
+
+
+@op
+def dense(x, lin):
+    """x [T, in] fp32 @ lin.T -> [T, out] fp32 (FP8: codes times the per-row scale; BF16 as stored)."""
+    if lin.q is None:
+        return x @ lin.w.T.float()
+    out = [(x @ lin.q[i:i + 16384].T.float()) * lin.s[i:i + 16384] for i in range(0, len(lin.q), 16384)]
+    return out[0] if len(out) == 1 else torch.cat(out, 1)
+
+
+@op
+def causal_conv(x, hist, w, dilation=1):
+    """Depthwise causal conv + SiLU of x [T, C] after history hist [(K-1)*d, C] (updated in place to the last rows)."""
+    full = torch.cat([hist, x])
+    hist.copy_(full[len(full) - len(hist):])
+    return F.silu(F.conv1d(full.T[None], w, groups=x.shape[1], dilation=dilation)[0].T)
+
+
+@op
+def gated_delta(q, k, v, g, beta, S):
+    """ref.gated_delta_rule from state S [H, 128, 128] (updated in place): one recurrent step for T = 1, else the
+    chunked (WY) form, 64 tokens a chunk (transformers' torch_chunk_gated_delta_rule / flash-linear-attention's chunk
+    kernels, as tests/test_ref.py). -> outputs [T, H, 128]."""
+    if len(q) == 1:
+        St = S * g[0].exp()[:, None, None]
+        delta = (v[0] - torch.einsum('hk,hkv->hv', k[0], St)) * beta[0][:, None]
+        St = St + k[0][:, :, None] * delta[:, None, :]
+        S.copy_(St)
+        return torch.einsum('hk,hkv->hv', q[0], St)[None]
+    q, k, v, g, beta = q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1), g.T, beta.T
+    St, out, T = S.clone(), [], q.shape[1]
+    for a in range(0, T, 64):
+        qc, kc, vc, gc, bc = q[:, a:a + 64], k[:, a:a + 64], v[:, a:a + 64], g[:, a:a + 64], beta[:, a:a + 64]
+        n = qc.shape[1]
+        G = gc.cumsum(-1)
+        mask = torch.ones(n, n, dtype=torch.bool, device=q.device).triu(1)
+        decay = (G[:, :, None] - G[:, None, :]).masked_fill(mask, float('-inf')).exp()
+        kb = kc * bc[..., None]
+        A = torch.eye(n, device=q.device) + ((kb @ kc.transpose(-1, -2)) * decay).tril(-1)
+        u = torch.linalg.solve_triangular(A, vc * bc[..., None], upper=False)
+        w = torch.linalg.solve_triangular(A, kb * G.exp()[..., None], upper=False)
+        vn = u - w @ St
+        out.append((qc * G.exp()[..., None]) @ St + ((qc @ kc.transpose(-1, -2)) * decay) @ vn)
+        St = St * G[:, -1:].exp()[..., None] + (kc * (G[:, -1:] - G).exp()[..., None]).transpose(-1, -2) @ vn
+    S.copy_(St)
+    return torch.cat(out, 1).transpose(0, 1)
+
+
+@op
+def experts(x, E, idx, w):
+    """Routed experts: x [T, 2048], idx / w [T, 8] (renormalized weights) -> sum_j w_j expert_j(x) [T, 2048], W4A16.
+    Few tokens: the chosen experts gathered (static shapes on the GPU); else one pass per expert used."""
+    T = len(x)
+    if T * 8 <= 64:
+        e = idx.flatten()
+        h = x.repeat_interleave(8, 0)[:, None, :]
+        y = (F.silu(h @ E.deq('gate_proj', e).mT) * (h @ E.deq('up_proj', e).mT)) @ E.deq('down_proj', e).mT
+        return (y.view(T, 8, -1) * w[..., None]).sum(1)
+    out = torch.zeros_like(x)
+    for e in idx.unique().tolist():
+        tok, slot = (idx == e).nonzero(as_tuple=True)
+        h = x[tok]
+        y = (F.silu(h @ E.deq('gate_proj', e).T) * (h @ E.deq('up_proj', e).T)) @ E.deq('down_proj', e).T
+        out.index_add_(0, tok, y * w[tok, slot, None])
+    return out
+
+
+def kv_quant(x, gs=16):
+    """[..., 256] -> int4 codes [..., 128] uint8 (two's complement, low nibble = even element) and e4m3 scales
+    [..., 256 / gs]: s = e4m3(amax / 7) per gs values, code = clamp(rne(x / s), -7, 7), 0 where s = 0 (ARCHITECTURE
+    §14.8, the format kernels/qsa.py writes)."""
+    g = x.unflatten(-1, (-1, gs))
+    s = (g.abs().amax(-1) / 7).to(F8)
+    sf = s.float()[..., None]
+    c = torch.where(sf > 0, g / sf, 0).round().clamp(-7, 7).to(torch.int8).flatten(-2).view(torch.uint8) & 15
+    return c[..., 0::2] | (c[..., 1::2] << 4), s
+
+
+def kv_dequant(c, s):
+    q = torch.stack([c & 15, c >> 4], -1).flatten(-2).to(torch.int8)
+    q = torch.where(q > 7, q - 16, q).float()
+    return (q.unflatten(-1, (s.shape[-1], -1)) * s.float()[..., None]).flatten(-2)
+
+
+def f8_quant(x):
+    """[..., 256] -> e4m3 values and a power-of-two fp32 scale [..., 1] per row: the smallest 2^e > amax / 448."""
+    a = (x.abs().amax(-1, keepdim=True) / 448).float()
+    s = ((a.view(torch.int32) & 0x7F800000) + 0x00800000).view(torch.float32)
+    return (x / s).to(F8), s
+
+
+def _flat(t, rpp, r):
+    """Pool row index of sequence rows r (int64 device tensor) through page table t."""
+    return t[r // rpp] * rpp + r % rpp
+
+
+def _u8(x):
+    return x.view(torch.uint8)
+
+
+def _rows(pool, n, r, layer):
+    """Layer `layer` of rows r of page tensor n, as a uint8 view (CPU indexing has no float8 kernels)."""
+    return _u8(pool.t[n].view(-1, *PAGE_LAYOUT[n][1]))[r, layer]
+
+
+@op
+def kv_write(pool, t, layer, p, k, v):
+    """Write K, V [T, 2, 256] of QSA layer `layer` at positions p [T] (device) into the pool in the kvpool.KV_FMT
+    formats (already rotated: Model.qsa applies ROT)."""
+    r = _flat(t, PAGE, p)
+    for n, x in (('k', k), ('v', v)):
+        c, s = kv_quant(x, KV_GS) if KV_FMT[n] == 'int4' else f8_quant(x)
+        for name, y in ((n, c), (n + 's', s)):
+            _u8(pool.t[name].view(-1, *PAGE_LAYOUT[name][1]))[r, layer] = _u8(y)
+
+
+def kv_read(pool, t, layer, pos):
+    """K, V fp32 [*pos.shape, 2, 256] at positions pos (device int64)."""
+    r, out = _flat(t, PAGE, pos), []
+    for n in 'kv':
+        c, s = (_rows(pool, x, r, layer).view(pool.t[x].dtype) for x in (n, n + 's'))
+        out.append(kv_dequant(c, s) if KV_FMT[n] == 'int4' else c.float() * s)
+    return out
+
+
+def ik_write(pool, t, layer, g, key):
+    """Indexer group keys key [n, 128] (fp32) at groups g [n]: FP8 e4m3 with a per-key fp32 scale (amax / 448), or
+    bf16 (QW_IK=bf16)."""
+    r = _flat(t, PAGE // GROUP, g)
+    ik = _u8(pool.t['ik'].view(-1, QSA, 128))
+    if IK_FMT == 'bf16':
+        ik[r, layer] = _u8(key.bfloat16())
+        return
+    s = key.abs().amax(-1).clamp_min(1e-30) / 448
+    ik[r, layer] = _u8((key / s[:, None]).to(F8))
+    pool.t['iks'].view(-1, QSA)[r, layer] = s
+
+
+def ik_read(pool, t, layer, G):
+    r = _flat(t, PAGE // GROUP, torch.arange(G, device=t.device))
+    q = _rows(pool, 'ik', r, layer).view(pool.t['ik'].dtype).float()
+    return q if IK_FMT == 'bf16' else q * pool.t['iks'].view(-1, QSA)[r, layer][:, None]
+
+
+@op
+def sparse_attn(pool, t, layer, q, qi, p, G, budget=BUDGET, ring=None):
+    """QSA attention for queries q [T, 16, 256] (normed, roped) at positions p [T] (device), indexer queries qi
+    [T, 4, 128], over the first G groups of the sequence (groups at or past a query's (p + 1) // 4 are masked):
+    ref.indexer's selection (top budget/4 finished groups + the tail group) and softmax over those tokens' K/V.
+    Queries in blocks so no [T, S, ...] K/V copy or [T, G] score matrix is ever whole. ring: the layer's bf16 ring
+    [RING, 2, 2, 256] (KV_WINDOW): positions less than KV_WINDOW before the query are read from it. -> [T, 16, 256]."""
+    T, K = len(q), min(budget // GROUP, G)
+    done = (p + 1) // GROUP
+    kg = ik_read(pool, t, layer, G) if G > K else None
+    S = GROUP * K + GROUP - 1
+    out, blk = [], max(1, (1 << 24) // (S * 512 + 4 * G))
+    ar4 = torch.arange(GROUP, device=q.device)
+    for a in range(0, T, blk):
+        d, pb = done[a:a + blk], p[a:a + blk]
+        if kg is None:  # every finished group is in budget: plain causal over [0, G)
+            grp = torch.arange(K, device=q.device).expand(len(d), K)
+        else:
+            sc = torch.relu(torch.einsum('thd,gd->thg', qi[a:a + blk], kg)).sum(1) / math.sqrt(128)
+            sc = sc.masked_fill(torch.arange(G, device=q.device)[None] >= d[:, None], float('-inf'))
+            grp = sc.topk(K, -1).indices
+        pos = torch.cat([(grp[..., None] * GROUP + ar4).flatten(1), GROUP * d[:, None] + ar4[:GROUP - 1]], 1)
+        ok = torch.cat([(grp < d[:, None]).repeat_interleave(GROUP, 1), pos[:, GROUP * K:] <= pb[:, None]], 1)
+        pos = torch.where(ok, pos, 0)
+        k, v = kv_read(pool, t, layer, pos)  # [b, S, 2, 256]
+        if ring is not None:
+            near = (pb[:, None] - pos < KV_WINDOW)[..., None, None]
+            kr = ring[pos % RING].float()
+            k, v = torch.where(near, kr[..., 0, :, :], k), torch.where(near, kr[..., 1, :, :], v)
+        qh = q[a:a + blk].unflatten(1, (2, 8))  # GQA: kv head j serves q heads 8j..8j+7
+        s = torch.einsum('bjhd,bsjd->bjhs', qh, k) * 256 ** -0.5
+        s = s.masked_fill(~ok[:, None, None], float('-inf')).softmax(-1)
+        out.append(torch.einsum('bjhs,bsjd->bjhd', s, v).flatten(1, 2))
+    return torch.cat(out)
+
+
+@op
+def sample(lg, temperature, top_p, top_k, noise):
+    """One row: logits lg [V] fp32 -> token id (int64 [1], on device). temperature <= 0: greedy; else top-k, then
+    top-p (drop tokens whose exclusive cumulative probability exceeds p), then argmax(p / noise) with noise [V] Exp(1)
+    in vocab order (an exact draw from p; the noise depends only on seed and position: see engine.pos_noise)."""
+    if not temperature or temperature <= 0:
+        return lg.argmax(-1, keepdim=True)
+    x, idx = lg.float() / temperature, None
+    if top_k and 0 < top_k < len(x):
+        x, idx = x.topk(top_k)
+    if top_p and top_p < 1.0:
+        if idx is None:
+            x, idx = x.sort(descending=True)
+        pr = torch.softmax(x, -1)
+        pr = pr.masked_fill(pr.cumsum(-1) - pr > top_p, 0)
+    else:
+        pr = torch.softmax(x, -1)
+    j = (pr / (noise if idx is None else noise[idx])).argmax(-1, keepdim=True)
+    return j if idx is None else idx.gather(-1, j)
+
+
+def edited(W, name, y):
+    e = W.get('edit/' + name)
+    return y if e is None else torch.addmm(y, y @ e['B'], e['B'].T, alpha=-e['s'])  # y - s (y B) B^T, 2 launches
+
+
+def hc_mix(W, p, x):
+    """ref.hc_mix with the mixes through `dense`."""
+    xn = rms_norm(x, W[p + 'hc_norm.weight'], group=HID)
+    d = OPS['dense']
+    mix = torch.sigmoid(d(F.silu(d(xn, W[p + 'input_mix_weight_down.weight']) / HC), W[p + 'input_mix_weight_up.weight']))
+    mixed = (mix * xn).unflatten(-1, (HC, HID)).mean(-2)
+    inj = W.get(p + 'block_inject_weight.weight')
+    return mixed, None if inj is None else 2 * torch.sigmoid(d(xn, inj) / HC)
+
+
+def hc_write(x, out, inject):
+    return x + (out[:, None, :] * inject[:, :, None]).flatten(1)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# per-sequence state
+
+class State:
+    """Recurrent state of S sequences (ARCHITECTURE §5), one tensor per kind with a leading slot dim. Torch path: fp32
+    throughout, so a chunk boundary changes nothing. Kernel path (kern): the kernels' layout (kvpool.STATE_LAYOUT):
+    bf16 conv histories, a 3-row bf16 indexer tail, plus irope_next (scratch: the tail rope commit_tail writes)."""
+
+    def __init__(self, dev, S, kern=False):
+        z = lambda *s, dt=torch.float32: torch.zeros(S, *s, dtype=dt, device=dev)  # noqa: E731
+        bf = torch.bfloat16
+        self.dn, self.irope = z(30, 32, 128, 128), z(2, 64)
+        if kern:
+            self.conv, self.pconv = z(30, 3, 8192, dt=bf), z(9, HC * HID, dt=bf)
+            self.itail = z(QSA, GROUP - 1, 128, dt=bf)
+            self.irope_next = z(2, 64)
+        else:
+            self.conv, self.pconv, self.itail = z(30, 3, 8192), z(9, HC * HID), z(QSA, GROUP, 128)
+        self.ring = z(QSA, RING, 2, 2, 256, dt=bf) if RING else None
+
+
+class Seq:
+    """One sequence: its recurrent state (slot `slot` of `state`, or a State of its own) and page-table row t (a
+    kvpool.Table's .t). pos: tokens done; rpos: the next text token's mRoPE position (ahead of pos after images); ple:
+    the 2 previous ids of the PLE n-gram hash (host ints). itail: raw indexer keys of the unfinished group by slot
+    pos % 4; irope: cos / sin at its start."""
+
+    def __init__(self, dev, t, kern=False, state=None, slot=0):
+        st = State(dev, 1, kern) if state is None else state
+        self.t, self.pos, self.rpos, self.ple, self.ring = t, 0, 0, (EOS, EOS), None
+        for n in self.TENSORS + (('irope_next',) if kern else ()):
+            setattr(self, n, getattr(st, n)[slot])
+
+    TENSORS = ('dn', 'conv', 'pconv', 'itail', 'irope') + (('ring',) if RING else ())
+
+    def load(self, o):
+        """Copy o's state into this one's tensors (fixed addresses: a captured decode graph keeps working)."""
+        for n in self.TENSORS:
+            getattr(self, n).copy_(getattr(o, n))
+        self.t.copy_(o.t)
+        self.pos, self.rpos, self.ple = o.pos, o.rpos, o.ple
+
+
+def mrope_positions(ids, grids=()):
+    """ref.mrope_positions without a Python step per text token (a 1M prompt is mostly text). -> [3, T] int64."""
+    ids = torch.as_tensor(ids)
+    pads = (ids == IMAGE_PAD).nonzero().flatten().tolist()
+    out = torch.empty(3, len(ids), dtype=torch.long)
+    cur = i = j = 0  # next token, index into pads
+    for t, h, w in grids:
+        h, w, k = h // 2, w // 2, pads[j]
+        n = t * h * w
+        out[:, i:k] = torch.arange(cur, cur + k - i)
+        cur += k - i
+        tt, hh, ww = torch.meshgrid(torch.arange(t), torch.arange(h), torch.arange(w), indexing='ij')
+        out[:, k:k + n] = torch.stack([tt.flatten(), hh.flatten(), ww.flatten()]) + cur
+        cur, i, j = cur + max(h, w), k + n, j + n
+    out[:, i:] = torch.arange(cur, cur + len(ids) - i)
+    return out
+
+
+def ngram_rows(ids, prev, mult, sizes, offsets):
+    """ref.ngram_rows continuing from prev = (id at t-2, id at t-1). -> rows [T, 16], the new prev."""
+    p2, p1, (a, b) = [], [], prev
+    for t in ids:
+        p2.append(a)
+        p1.append(b)
+        a, b = (EOS, EOS) if t == EOS else (b, t)
+    h2 = (torch.tensor(ids) * mult[0]) ^ (torch.tensor(p1) * mult[1])
+    h3 = h2 ^ (torch.tensor(p2) * mult[2])
+    rows = torch.cat([torch.remainder(h2[:, None], sizes[:8]) + offsets[:8],
+                      torch.remainder(h3[:, None], sizes[8:]) + offsets[8:]], 1)
+    return rows, (a, b)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# the model
+
+class Model:
+    def __init__(self, model_dir, dev='cpu', pool=None, edit=None, budget=BUDGET, layers=40):
+        """pool: the kvpool.KVPool the QSA layers read and write. edit: ref.load_edit's dict (None: $QWEN_EDIT).
+        layers < 40: only the first ones (tests)."""
+        self.dev, self.pool, self.budget = torch.device(dev), pool, budget
+        ck = self.ck = ref.Checkpoint.from_dir(model_dir)
+        edit = ref.load_edit() if edit is None else edit
+        self.K = use_kernels(self.dev)
+        self.kernels = [] if self.K is None else ['fp8.gemm', 'hc.mix', 'ple.gate/conv', 'moe.moe',
+                                                  'deltanet.prefill/step', 'qsa.write/select/attention', 'sample']
+        self.L = [load_layer(ck, i, self.dev, edit) for i in range(layers)]
+        self.E = [Experts(ck, i, self.dev, self.K and self.K.moe) for i in range(layers)]
+        self.final = {k: Lin(v, self.dev, FP8_DENSE and 'input_mix' in k) if v.dim() == 2 else v.float().to(self.dev)
+                      for k, v in ((k, ck.raw(LM + 'hyper_connection_mixer.' + k))
+                                   for k in ('hc_norm.weight', 'input_mix_weight_down.weight',
+                                             'input_mix_weight_up.weight'))}
+        self.lm_head = Lin(ck.raw('lm_head.weight'), self.dev, FP8_DENSE)
+        self.embed_w = ck.raw(LM + 'embed_tokens.weight')  # host mmap view (§3.4)
+        e = LM + 'layers.1.ple.ple_embedding.'
+        self.ple_hash = [ck.raw(e + n).clone() for n in ('layer_multipliers', 'ngram_heads_vocab_sizes',
+                                                         'ngram_heads_offsets')]
+        if self.K is not None:
+            self._kernel_weights(model_dir)
+        self.vdt = torch.float32 if self.dev.type == 'cpu' else torch.bfloat16
+        V = 'model.visual.'
+        self.V = {n[len(V):]: ck.raw(n).to(self.dev) for n in ck.loc if n.startswith(V)}
+
+    def _kernel_weights(self, model_dir):
+        """The kernel path's views of the weights (bf16 norms, (codes, scale) pairs, gate|up of the shared expert in
+        one matrix: exact, the scales are per row), the PLE table as raw FP8 bytes and the per-step constants."""
+        K, dev, bf = self.K, self.dev, torch.bfloat16
+
+        def cat_rows(*ls):  # one Lin of the stacked rows (exact: the FP8 scales are per row)
+            c = Lin.__new__(Lin)
+            c.w, c.q, c.s = ((None, torch.cat([x.q for x in ls]), torch.cat([x.s for x in ls])) if ls[0].q is not None
+                             else (torch.cat([x.w for x in ls]), None, None))
+            return c
+
+        def mixw(W, p):
+            qs = lambda lin: (lin.w, torch.ones(len(lin), device=dev)) if lin.q is None else (lin.q, lin.s)  # noqa
+            inj = W.get(p + 'block_inject_weight.weight')
+            return {'norm': W[p + 'hc_norm.weight'].to(bf), 'down': qs(W[p + 'input_mix_weight_down.weight']),
+                    'up': qs(W[p + 'input_mix_weight_up.weight']), 'inject': None if inj is None else inj.w}
+        for W in self.L:
+            W['k/attn'], W['k/mlp'] = mixw(W, 'attn_hyper_connection.'), mixw(W, 'mlp_hyper_connection.')
+            W['k/shared_gu'] = cat_rows(*(W.pop(f'mlp.shared_expert.{n}_proj.weight') for n in ('gate', 'up')))
+            a = 'linear_attn.'
+            if a + 'A_log' in W:
+                W['k/ab'] = cat_rows(W[a + 'in_proj_a.weight'], W[a + 'in_proj_b.weight'])
+                W['k/dn'] = {'conv': W[a + 'conv1d.weight'], 'A_log': W[a + 'A_log'], 'dt_bias': W[a + 'dt_bias'],
+                             'norm': W[a + 'norm.weight']}
+            else:
+                a = 'self_attn.'
+                W['k/qsa'] = {'q_norm': W[a + 'q_norm.weight'], 'k_norm': W[a + 'k_norm.weight'],
+                              'iq_norm': W[a + 'indexer.q_layernorm.weight'],
+                              'ik_norm': W[a + 'indexer.k_layernorm.weight']}
+        self.final_k = mixw(self.final, '')
+        if len(self.L) > 1:
+            W = self.L[1]
+            W['k/ple'] = {n: W[f'ple.{n}.weight'].to(bf) for n in ('norm_key', 'norm_query', 'norm_conv', 'conv1d')}
+        self.ple_table = K.ple.Table(model_dir)
+        self.ple_s = [torch.full((n,), self.ple_table.scale, device=dev) for n in (HC * HID, HID)]
+        self.slot0 = torch.zeros(1, dtype=torch.int32, device=dev)
+
+    # ------------------------------------------------------------------ host side
+    def ple_rows(self, rows):
+        """PLE n-gram rows [T, 16] -> [T, 16 * 128] fp32: gathered by the CPU from the mmapped FP8 table (§14.1)."""
+        return self.ck.ple_rows(rows).flatten(1)
+
+    def prefetch(self, s, ids):
+        """Start reading the PLE rows of s's next chunk ids from the SSD in the background (kernel path)."""
+        if self.K is not None:
+            self.ple_table.prefetch(ngram_rows(list(ids), s.ple, *self.ple_hash)[0].flatten().numpy())
+
+    def _up(self, t):
+        """Host tensor -> the device without a host sync (pinned staging; torch's copy from pageable memory waits for
+        the GPU, which would drain the prefill pipeline every chunk)."""
+        return t.pin_memory().to(self.dev, non_blocking=True) if self.dev.type == 'cuda' else t.to(self.dev)
+
+    def prep(self, s, ids, pos3, img=None):
+        """Host part of a step: embedding rows (image pads replaced by img = (features [n, 2048], chunk rows [n])),
+        PLE rows, mRoPE cos / sin for positions pos3 [3, T]. -> (x [T, 2048] fp32, PLE rows, cos, sin, new PLE
+        context) on the device; PLE rows are [T, 2048] fp32 (torch path) or the raw e4m3 bytes (kernel path)."""
+        x = self._up(self.embed_w[torch.as_tensor(ids)]).float()
+        if img is not None:
+            x[img[1].to(self.dev)] = img[0].float()
+        rows, ple = ngram_rows(list(ids), s.ple, *self.ple_hash)
+        cos, sin = ref.mrope_cos_sin(pos3)
+        pe = self.ple_rows(rows) if self.K is None else \
+            torch.from_numpy(self.ple_table.gather(rows.flatten().numpy())).view(len(ids), -1)
+        return x, self._up(pe), self._up(cos), self._up(sin), ple
+
+    def forward(self, s, ids, pos3, img=None, logits='last'):
+        """Prefill a chunk: ids (host ints) at positions s.pos.., pos3 [3, T] their mRoPE positions. Updates s.
+        -> logits [1 or T, VOCAB] fp32 (logits='all': every position, tests only)."""
+        x, emb, cos, sin, ple = self.prep(s, ids, pos3, img)
+        T = len(ids)
+        if self.K is not None:
+            st = SimpleNamespace(dn=s.dn[None], conv=s.conv[None], pconv=s.pconv[None], itail=s.itail[None],
+                                 irope=s.irope[None], irope_next=s.irope_next[None], slots=self.slot0, tbl=s.t[None],
+                                 P0=torch.full((1,), s.pos, dtype=torch.int32, device=self.dev), B=1, n=T,
+                                 decode=False, last=s.pos + T - 1)
+            out = self._k_core(st, x, emb, cos, sin, last=logits != 'all')
+        else:
+            p = torch.arange(s.pos, s.pos + T, device=self.dev)
+            out = self.core(s, x, emb, cos, sin, p, decode=False, all_logits=logits == 'all')
+        self.post(s, T, pos3, ple)
+        return out
+
+    @staticmethod
+    def post(s, T, pos3, ple):
+        s.pos, s.rpos, s.ple = s.pos + T, int(pos3[:, -1].max()) + 1, ple
+
+    def decode_pos(self, s):
+        return torch.full((3, 1), s.rpos)
+
+    # ------------------------------------------------------------------ device side
+    def core(self, s, x, emb, cos, sin, p, decode, all_logits=False):
+        """Torch path: all layers + lm_head. decode: the T = 1 step (static shapes, no host sync); p [T] device
+        positions. -> logits [1 or T, VOCAB]."""
+        if decode:  # a group starting here: its rope for the indexer tail
+            s.irope.copy_(torch.where(p % GROUP == 0, torch.stack([cos[0], sin[0]]), s.irope))
+        x = x.repeat(1, HC)
+        for i, W in enumerate(self.L):
+            if i == 1:
+                x = x + self.ple(W, s, x, emb)
+            a, inj = hc_mix(W, 'attn_hyper_connection.', x)
+            y = self.deltanet(W, s, i, a, decode) if ref.is_linear(i) else self.qsa(W, s, i, a, cos, sin, p, decode)
+            x = hc_write(x, y, inj)
+            a, inj = hc_mix(W, 'mlp_hyper_connection.', x)
+            x = hc_write(x, self.moe(W, i, a), inj)
+        if not decode:
+            self._tail_rope(s, cos, sin, len(x))
+        h = hc_mix(self.final, '', x if all_logits else x[-1:])[0]
+        return OPS['dense'](h, self.lm_head)
+
+    # ------------------------------------------------------------------ device side, kernel path
+    def _k_core(self, st, x, pe, cos, sin, last=True, out=None):
+        """Kernel path: all layers + lm_head over the batch view st (B sequences of n tokens, rows sequence-major):
+        slot pools dn / conv / pconv / itail / irope / irope_next [S, ...], slots [B] int32, P0 [B] int32 (first
+        position of each sequence's rows), tbl [B, pages] int64, decode (n = 1, static: scans st.ng groups; one: ones
+        [B] int32) or prefill (B = 1, host ints n and last). x [rows, 2048] fp32 embeddings, pe [rows, 2048] e4m3 PLE
+        bytes, cos / sin [rows, 64]. Each block's write-back into the residual is fused into the next mix (hc.mix
+        prev). last: logits of each sequence's last row only (prefill), else of every row. -> logits [B or rows, VOCAB]
+        fp32 (into out)."""
+        hc = self.K.hc
+        st.irope_next.copy_(st.irope)  # commit_tail writes the new tail's rope here (write() reads the old one)
+        x, pend = x.repeat(1, HC), None
+        for i, W in enumerate(self.L):
+            if i == 1:  # PLE adds to the whole residual: settle the pending write first
+                x, pend = hc.write(x, *pend), None
+                self._k_ple(W, st, x, pe)
+            a, inj, x = self._mix(W['k/attn'], x, pend)
+            y = self._k_deltanet(W, st, i, a) if ref.is_linear(i) else self._k_qsa(W, st, i, a, cos, sin)
+            a, inj, x = self._mix(W['k/mlp'], x, (y, inj))
+            pend = (self._k_moe(W, i, a), inj)
+        st.irope.copy_(st.irope_next)
+        if last and st.n > 1:
+            x, pend = x[st.n - 1::st.n], tuple(t[st.n - 1::st.n].contiguous() for t in pend)
+        h = self._mix(self.final_k, x.contiguous(), pend)[0]
+        return self._g(h, self.lm_head, out=out)
+
+    def _g(self, x, lin, dt=torch.float32, s=None, out=None):
+        """x [T, in] bf16 @ lin.T through fp8.gemm -> [T, out] in dtype dt (or into out); s overrides lin's scale."""
+        out = torch.empty(len(x), len(lin), dtype=dt, device=x.device) if out is None else out
+        return self.K.fp8.gemm(x, lin.w if lin.q is None else lin.q, lin.s if s is None else s, out=out)
+
+    def _edited(self, W, name, y):
+        """edited() through common.edit (one launch, the same rounding at every batch size)."""
+        e = W.get('edit/' + name)
+        return y if e is None else self.K.common.edit(y, e['B'], e['s'])
+
+    def _mix(self, Wm, x, pend):
+        """hc.mix of residual x, first adding the pending block output pend = (y, inject) (into a new residual)."""
+        if pend is None:
+            return (*self.K.hc.mix(x, Wm), x)
+        xo = torch.empty_like(x)
+        return (*self.K.hc.mix(x, Wm, pend, xo), xo)
+
+    def _k_ple(self, W, st, x, pe):
+        """kernels/ple.py: x += PLE (projections of the 16 rows, gate, dilated conv over the slot's history)."""
+        P, bf, Wp = self.K.ple, torch.bfloat16, W['k/ple']
+        e = pe.view(F8).to(bf)  # e4m3 -> bf16 is exact; the table's scalar scale goes on the GEMM outputs
+        kp = self._g(e, W['ple.key_proj.weight'], bf, self.ple_s[0])
+        v = self._g(e, W['ple.value_proj.weight'], bf, self.ple_s[1])
+        gated, normed = P.gate(kp, v, x, Wp['norm_key'], Wp['norm_query'], Wp['norm_conv'])
+        P.conv(x, gated, normed, Wp['conv1d'], st.pconv, st.slots)
+        P.commit_hist(st.pconv, st.slots, normed.view(st.B, st.n, -1))
+
+    def _k_deltanet(self, W, st, layer, x):
+        """kernels/deltanet.py: conv + delta rule + gated norm over the slot pools (prefill: slot 0 of a 1-pool)."""
+        a, g, bf, K = 'linear_attn.', self._g, torch.bfloat16, self.K
+        qkv, z = (g(x, W[f'{a}in_proj_{n}.weight'], bf) for n in ('qkv', 'z'))
+        ab = g(x, W['k/ab'], bf)  # a|b in one GEMM (both 32 rows): the deltanet kernels read the column views
+        ga, gb = ab[:, :32], ab[:, 32:]
+        S, cv = st.dn[:, dn_index(layer)], st.conv[:, dn_index(layer)]
+        if st.decode:
+            r = lambda t: t.view(st.B, 1, -1)  # noqa: E731
+            o = K.deltanet.step(r(qkv), r(ga), r(gb), r(z), W['k/dn'], S, cv, st.slots, st.one).view(st.B, -1)
+            K.common.commit_hist(cv, st.slots, r(qkv))
+        else:
+            o = K.deltanet.prefill(qkv, ga, gb, z, W['k/dn'], S, cv, 0)
+        return self._edited(W, a + 'out_proj.weight', g(o, W[a + 'out_proj.weight']))
+
+    def _k_qsa(self, W, st, layer, x, cos, sin):
+        """kernels/qsa.py: write K/V + finished indexer groups, select, attention; the tail advances into irope_next.
+        Decode scans st.ng groups (a static bucket >= every row's finished groups; <= 512: no selection needed)."""
+        a, g, bf, K, li = 'self_attn.', self._g, torch.bfloat16, self.K.qsa, layer // 4
+        qg, kr, v, iqk = (g(x, W[f'{a}{n}.weight'], bf) for n in ('q_proj', 'k_proj', 'v_proj',
+                                                                    'indexer.index_qk_proj'))
+        Wk, pool, it, B, n = W['k/qsa'], self.pool.t, st.itail[:, li], st.B, st.n
+        K.write(kr, v, iqk[:, 512:], cos, sin, Wk, pool, li, st.tbl, st.P0, it, st.irope, st.slots)
+        ng = st.ng if st.decode else (st.last + 1) // GROUP
+        sel = K.select(iqk[:, :512], cos, sin, Wk, pool, li, st.tbl, st.P0, n, ng=ng) if ng > K.TOPK else None
+        o = K.attention(qg, cos, sin, Wk, pool, li, st.tbl, st.P0, n, sel=sel,
+                        dense=not st.decode and st.last <= K.DENSE_MAX)
+        K.commit_tail(it, st.irope_next, st.slots, iqk.view(B, n, -1)[:, :, 512:], cos.view(B, n, -1),
+                      sin.view(B, n, -1), st.P0)
+        return self._edited(W, a + 'o_proj.weight', g(o, W[a + 'o_proj.weight']))
+
+    def _k_moe(self, W, layer, x):
+        """moe on the kernel path: router, kernels/moe.py routed experts, the gated shared expert (fp8.gemm)."""
+        g, s = self._g, 'mlp.shared_expert.'
+        idx, wts = self.K.moe.route(g(x, W['mlp.gate.weight']))
+        out = self._edited(W, 'mlp.experts.down_proj', self.K.moe.moe(x, idx, wts, self.E[layer].k))
+        gu = g(x, W['k/shared_gu'])
+        sh = g((F.silu(gu[:, :512]) * gu[:, 512:]).to(torch.bfloat16), W[s + 'down_proj.weight'])
+        gate = torch.sigmoid(g(x, W['mlp.shared_expert_gate.weight']))
+        return out + gate * self._edited(W, s + 'down_proj.weight', sh)
+
+    @staticmethod
+    def _tail_rope(s, cos, sin, T):
+        a, b = s.pos, s.pos + T
+        start = GROUP * (b // GROUP)
+        if start < b and start >= a:  # the unfinished group at the end starts inside this chunk
+            s.irope.copy_(torch.stack([cos[start - a], sin[start - a]]))
+
+    def ple(self, W, s, x, emb):
+        """ref.ple over carried state: the n-gram rows came from prep; the dilated conv continues s.pconv."""
+        d = OPS['dense']
+        key = rms_norm(d(emb, W['ple.key_proj.weight']), W['ple.norm_key.weight'], group=HID).unflatten(-1, (HC, HID))
+        value = d(emb, W['ple.value_proj.weight'])
+        query = rms_norm(x, W['ple.norm_query.weight'], group=HID).unflatten(-1, (HC, HID))
+        gate = (key * query).sum(-1, keepdim=True) / math.sqrt(HID)
+        gate = gate.sign() * gate.abs().clamp_min(1e-6).sqrt()
+        gated = (torch.sigmoid(gate) * value[:, None]).flatten(1)
+        normed = rms_norm(gated, W['ple.norm_conv.weight'], group=HID)
+        return gated + OPS['causal_conv'](normed, s.pconv, W['ple.conv1d.weight'], 3)
+
+    def deltanet(self, W, s, layer, x, decode=False):
+        T, a, i, d = len(x), 'linear_attn.', dn_index(layer), OPS['dense']
+        qkv = OPS['causal_conv'](d(x, W[a + 'in_proj_qkv.weight']), s.conv[i], W[a + 'conv1d.weight'])
+        q, k, v = qkv.split([2048, 2048, 4096], -1)
+        q = l2norm(q.reshape(T, 16, 128)).repeat_interleave(2, 1) * 128 ** -0.5
+        k = l2norm(k.reshape(T, 16, 128)).repeat_interleave(2, 1)
+        beta = torch.sigmoid(d(x, W[a + 'in_proj_b.weight']))
+        g = -W[a + 'A_log'].exp() * F.softplus(d(x, W[a + 'in_proj_a.weight']) + W[a + 'dt_bias'])
+        o = OPS['gated_delta'](q, k, v.reshape(T, 32, 128), g, beta, s.dn[i])
+        z = d(x, W[a + 'in_proj_z.weight']).view(T, 32, 128)
+        o = o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + 1e-6) * W[a + 'norm.weight'] * torch.sigmoid(z)
+        return edited(W, a + 'out_proj.weight', d(o.flatten(1), W[a + 'out_proj.weight']))
+
+    def qsa(self, W, s, layer, x, cos, sin, p, decode):
+        T, a, li, d, pool = len(x), 'self_attn.', layer // 4, OPS['dense'], self.pool
+        q, gate = d(x, W[a + 'q_proj.weight']).view(T, 16, 512).split(256, -1)
+        q = apply_rope(rms_norm(q, W[a + 'q_norm.weight']), cos, sin)
+        k = apply_rope(rms_norm(d(x, W[a + 'k_proj.weight']).view(T, 2, 256), W[a + 'k_norm.weight']), cos, sin)
+        v = d(x, W[a + 'v_proj.weight']).view(T, 2, 256)
+        q, k, v = hadamard(q, ROT['k']), hadamard(k, ROT['k']), hadamard(v, ROT['v'])  # q.k unchanged
+        OPS['kv_write'](pool, s.t, li, p, k, v)
+        if s.ring is not None:
+            assert T <= RING - KV_WINDOW, 'prefill chunk longer than QW_CHUNK: the bf16 ring would wrap'
+            s.ring[li].index_copy_(0, p % RING, torch.stack([k, v], 1).bfloat16())
+        qi = self.index_keys(W, s, li, x, cos, sin, p, decode)
+        G = len(s.t) * (PAGE // GROUP) if decode else (s.pos + T) // GROUP  # decode: every group the table spans
+        o = OPS['sparse_attn'](pool, s.t, li, q, qi, p, max(G, 1), self.budget, None if s.ring is None else s.ring[li])
+        o = hadamard(o, ROT['v']).reshape(T, 4096) * torch.sigmoid(gate.reshape(T, 4096))
+        return edited(W, a + 'o_proj.weight', d(o, W[a + 'o_proj.weight']))
+
+    def index_keys(self, W, s, li, x, cos, sin, p, decode):
+        """Indexer queries [T, 4, 128]; writes the group keys of groups that finish in this chunk to the pool (mean of
+        the 4 raw keys, norm, RoPE at the group's first token: ref.indexer) and keeps the unfinished tail in s.itail.
+        decode: the token's raw key goes to slot p % 4 and its group's key is (re)written every step, so the key is
+        final when the group finishes (an unfinished group is never selected)."""
+        i = 'self_attn.indexer.'
+        T = len(x)
+        qk = OPS['dense'](x, W[i + 'index_qk_proj.weight'])
+        qi = apply_rope(rms_norm(qk[:, :512].view(T, 4, 128), W[i + 'q_layernorm.weight']), cos, sin)
+        raw, tail, kn = qk[:, 512:], s.itail[li], W[i + 'k_layernorm.weight']
+        if decode:
+            tail.index_copy_(0, p % GROUP, raw)
+            key = apply_rope(rms_norm(tail.mean(0, keepdim=True), kn)[:, None], s.irope[:1], s.irope[1:])[:, 0]
+            ik_write(self.pool, s.t, li, p // GROUP, key)
+            return qi
+        a, b = s.pos, s.pos + T
+        start = GROUP * (a // GROUP)
+        allraw = torch.cat([tail[:a - start], raw])  # positions start .. b - 1
+        n = (b - start) // GROUP
+        if n:
+            gs = torch.arange(start, start + GROUP * n, GROUP)
+            cs = torch.stack([cos[(gs - a).clamp_min(0)], sin[(gs - a).clamp_min(0)]])  # [2, n, 64]
+            if start < a:  # the group that started before this chunk
+                cs[:, 0] = s.irope
+            key = apply_rope(rms_norm(allraw[:GROUP * n].view(n, GROUP, 128).mean(1), kn)[:, None], cs[0], cs[1])[:, 0]
+            ik_write(self.pool, s.t, li, (gs // GROUP).to(self.dev), key)
+        left = allraw[GROUP * n:]
+        tail[:len(left)] = left
+        return qi
+
+    def moe(self, W, layer, x):
+        """ref.moe: softmax top-8 renormalized routed experts (one edit on their sum) + the gated shared expert."""
+        d = OPS['dense']
+        w, idx = d(x, W['mlp.gate.weight']).softmax(-1).topk(8, -1)
+        out = edited(W, 'mlp.experts.down_proj', OPS['experts'](x, self.E[layer], idx, w / w.sum(-1, keepdim=True)))
+        s = 'mlp.shared_expert.'
+        sh = d(F.silu(d(x, W[s + 'gate_proj.weight'])) * d(x, W[s + 'up_proj.weight']), W[s + 'down_proj.weight'])
+        return out + torch.sigmoid(d(x, W['mlp.shared_expert_gate.weight'])) * edited(W, s + 'down_proj.weight', sh)
+
+    # ------------------------------------------------------------------ vision
+    @torch.no_grad()
+    def vision(self, pixels, grid):
+        """ref.vision for one image (pixel_values [patches, 1536], grid (1, h, w)) with sdpa attention (fp32 on CPU,
+        bf16 on the GPU). -> features [patches / 4, 2048] fp32."""
+        V, dt, dev = self.V, self.vdt, self.dev
+        lin = lambda x, n: F.linear(x, V[n + '.weight'].to(dt).flatten(1), V[n + '.bias'].to(dt))  # noqa: E731
+        ln = lambda x, n: F.layer_norm(x, x.shape[-1:], V[n + '.weight'].to(dt), V[n + '.bias'].to(dt), 1e-6)  # noqa
+        _, h, w = grid
+        x = lin(pixels.to(dev, dt), 'patch_embed.proj')
+        x = x + ref.vision_pos_embed(V['pos_embed.weight'].float(), h, w).to(dt)
+        cos, sin = (c.to(dev, dt) for c in ref.vision_cos_sin(h, w))
+        N = len(x)
+        for b in range(27):
+            B = f'blocks.{b}.'
+            q, k, v = lin(ln(x, B + 'norm1'), B + 'attn.qkv').view(N, 3, 16, 72).unbind(1)
+            q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+            o = F.scaled_dot_product_attention(q.transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1))
+            x = x + lin(o.transpose(0, 1).reshape(N, -1), B + 'attn.proj')
+            x = x + lin(F.gelu(lin(ln(x, B + 'norm2'), B + 'mlp.linear_fc1'), approximate='tanh'), B + 'mlp.linear_fc2')
+        x = ln(x, 'merger.norm').view(-1, 4 * 1152)
+        return lin(F.gelu(lin(x, 'merger.linear_fc1')), 'merger.linear_fc2').float()
+
+
+class Decoder:
+    """Batched decode on the kernel path over the engine's S decode slots. A step feeds each row's token at its next
+    position and samples the next one on the device (kernels/sample.py: logit_bias, penalties, temperature, top-k,
+    top-p, min-p, seeded Gumbel noise); it is one CUDA graph per key (batch size B, indexer scan bucket ng, sort),
+    captured on first use. ng = the power of two >= every row's finished groups (512: no selection at all), so the
+    scan grows with the context instead of covering the whole pool. Graph inputs: one packed host buffer (pinned) ->
+    one H2D copy; outputs: static logits [S, V] and tokens [S]; all graphs share one memory pool (they never overlap).
+
+    The host step, and why it stays: the token embedding (1 GB) and the PLE table (20.5 GB) are host memory (§3.4,
+    §14.1), so the rows a step feeds are gathered by the CPU once its token is known. The engine reads every token
+    anyway (detokenize, stops, grammars), so a step is: replay -> one event sync -> read the B tokens -> hash their
+    n-grams and gather their embedding + 16 PLE rows (CPU, tens of µs) -> one H2D copy -> next replay. The n-gram hash
+    runs on the host too (not ple.ngram in the graph): one path for graph-sampled and host-sampled tokens (grammar /
+    logprobs rows sample on the host from the logits). The pinned-memory GPU gather (§3.3) moves hash + gather into the
+    graph and removes the sync from the step's critical path.
+    Capture: capture_error_mode='thread_local' (inkgine 2026-11-23); a failed capture runs that key eager (never a
+    failed request). The capture warm-up runs the real step, so the rows' state is saved and restored around it."""
+    FIELDS = dict(emb=((HID,), torch.bfloat16), pe=((HID,), torch.uint8), cos=((64,), torch.float32),
+                  sin=((64,), torch.float32), P0=((), torch.int32), slots=((), torch.int32), top_k=((), torch.int32),
+                  slots64=((), torch.int64), tok=((), torch.int64), seed=((), torch.int64), step=((), torch.int64),
+                  temp=((), torch.float32), top_p=((), torch.float32), min_p=((), torch.float32),
+                  rep=((), torch.float32), freq=((), torch.float32), pres=((), torch.float32))
+
+    def __init__(self, m, S):
+        self.m, self.S, dev = m, S, m.dev
+        cuda = dev.type == 'cuda'
+        self.state = State(dev, S, kern=True)
+        self.tbl = torch.zeros(S, m.pool.n, dtype=torch.long, device=dev)
+        self.seqs = [Seq(dev, self.tbl[k], True, self.state, k) for k in range(S)]
+        V = self.V = len(m.lm_head)
+        self.bias, self.counts = torch.zeros(S, V, device=dev), torch.zeros(S, V, dtype=torch.int32, device=dev)
+        self.seen = torch.zeros(S, V, dtype=torch.uint8, device=dev)  # repetition penalty: output tokens only
+        self.one = torch.ones(S, dtype=torch.int32, device=dev)
+        self.lg, self.tok = torch.empty(S, V, device=dev), torch.zeros(S, dtype=torch.long, device=dev)
+        self.tok_h = torch.zeros(S, dtype=torch.long, pin_memory=cuda)
+        off, spans = 0, {}
+        for n, (sh, dt) in self.FIELDS.items():
+            nb = S * math.prod(sh) * dt.itemsize
+            spans[n], off = (off, nb, sh, dt), off + -(-nb // 16) * 16
+        self.hb = torch.zeros(off, dtype=torch.uint8, pin_memory=cuda)
+        self.db = torch.zeros(off, dtype=torch.uint8, device=dev)
+        views = lambda b: {n: b[o:o + nb].view(dt).view(S, *sh) for n, (o, nb, sh, dt) in spans.items()}  # noqa
+        self.h, self.d = views(self.hb), views(self.db)
+        self.graphs, self.gpool, self.graph = {}, None, GRAPH and cuda
+        self.ev = torch.cuda.Event() if cuda else None
+
+    def load(self, k, seq, bias=None):
+        """Slot k takes over sequence seq (state and page table copied in); sampler counts reset; bias = logit_bias
+        as (ids, values) for device sampling, else none. -> the slot's Seq."""
+        s = self.seqs[k]
+        s.load(seq)
+        self.counts[k].zero_()
+        self.bias[k].zero_()
+        if bias is not None:
+            self.bias[k].index_add_(0, bias[0].to(self.m.dev), bias[1].to(self.m.dev))
+        return s
+
+    def step(self, rows):
+        """rows: [(slot, token fed, sampler)], sampler = (temperature, top_p, top_k, min_p, repetition, frequency,
+        presence, seed); temperature <= 0: greedy. -> (logits [B, V] (static, valid until the next step; with the
+        sampler's bias / penalties applied in place, so pass neutral ones for rows sampled on the host), sampled
+        tokens: B host ints). Advances the slots' pos / rpos / ple."""
+        m, H, B = self.m, self.h, len(rows)
+        need, sort, rpos = 0, False, []
+        for i, (k, t, sp) in enumerate(rows):
+            s = self.seqs[k]
+            r16, s.ple = ngram_rows([t], s.ple, *m.ple_hash)
+            H['emb'][i] = m.embed_w[t]
+            H['pe'][i] = torch.from_numpy(m.ple_table.gather(r16.flatten().numpy())).view(-1)
+            temp, top_p, top_k, min_p, rep, freq, pres, seed = sp
+            for n, v in (('P0', s.pos), ('slots', k), ('slots64', k), ('tok', t), ('step', s.pos + 1),
+                         ('seed', seed & 0x7FFFFFFFFFFFFFFF), ('temp', temp), ('top_p', top_p), ('top_k', top_k),
+                         ('min_p', min_p), ('rep', rep), ('freq', freq), ('pres', pres)):
+                H[n][i] = v
+            sort |= temp > 0 and (0 < top_k < self.V or top_p < 1)
+            need = max(need, (s.pos + 1) // GROUP)
+            rpos.append(s.rpos)
+        H['cos'][:B], H['sin'][:B] = ref.mrope_cos_sin(torch.tensor(rpos).expand(3, B))
+        self.db.copy_(self.hb, non_blocking=True)
+        top = m.K.qsa.TOPK
+        key = (B, top if need <= top else min(1 << (need - 1).bit_length(), self.tbl.shape[1] * (PAGE // GROUP)), sort)
+        if self.graph and key not in self.graphs:
+            self.graphs[key] = self._capture(key)
+        g = self.graphs.get(key) if self.graph else None
+        if g is None:
+            self._body(*key)
+        else:
+            g.replay()
+        self.tok_h[:B].copy_(self.tok[:B], non_blocking=True)
+        if self.ev is not None:  # the step's one host sync
+            self.ev.record()
+            self.ev.synchronize()
+        for k, _, _ in rows:
+            self.seqs[k].pos += 1
+            self.seqs[k].rpos += 1
+        return self.lg[:B], self.tok_h[:B].tolist()
+
+    def _body(self, B, ng, sort):
+        K, st, d = self.m.K, self.state, {n: v[:B] for n, v in self.d.items()}
+        sl = d['slots64']
+        v = SimpleNamespace(dn=st.dn, conv=st.conv, pconv=st.pconv, itail=st.itail, irope=st.irope,
+                            irope_next=st.irope_next, slots=d['slots'], P0=d['P0'], tbl=self.tbl.index_select(0, sl),
+                            B=B, n=1, decode=True, ng=ng, one=self.one[:B])
+        lg = self.m._k_core(v, d['emb'].float(), d['pe'], d['cos'], d['sin'], last=False, out=self.lg[:B])
+        self.counts.view(-1).scatter_add_(0, sl * self.V + d['tok'], self.one[:B])  # the fed token is an output
+        K.sample.process(lg, self.bias.index_select(0, sl), self.counts.index_select(0, sl), self.seen[:B], d['rep'],
+                         d['freq'], d['pres'])
+        self.tok[:B] = K.sample.sample(lg, d['temp'], d['top_p'], d['top_k'], d['min_p'], d['seed'], d['step'], sort)
+
+    def _capture(self, key):
+        """CUDA graph of _body(*key), or None (that key runs eager). The step's inputs are already on the device."""
+        st, sl = self.state, self.d['slots64'][:key[0]]
+        keep = [(t, t[sl].clone()) for t in (st.dn, st.conv, st.pconv, st.itail, st.irope, self.counts)]
+        cur = torch.cuda.current_stream()
+        try:
+            side = torch.cuda.Stream()
+            side.wait_stream(cur)
+            with torch.cuda.stream(side):  # first launches (compiles, lazy inits) outside the capture
+                self._body(*key)
+            cur.wait_stream(side)
+            g = torch.cuda.CUDAGraph()
+            self.gpool = self.gpool or torch.cuda.graph_pool_handle()
+            with torch.cuda.graph(g, pool=self.gpool, capture_error_mode='thread_local'):
+                self._body(*key)
+            return g
+        except Exception as e:
+            print(f'decode graph capture {key} failed, running eager: {type(e).__name__}: {e}'[:300], flush=True)
+            return None
+        finally:  # (KV and indexer rows the warm-up wrote are rewritten with the same values by the real step)
+            for t, v in keep:
+                t.index_copy_(0, sl, v)

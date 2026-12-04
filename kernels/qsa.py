@@ -1,0 +1,422 @@
+"""Qwen Sparse Attention (ref.qsa / ref.indexer) over the paged pool: 16 query heads, 2 KV heads (GQA 8), head dim
+256, RoPE on the first 64 dims, sigmoid output gate; an indexer that keeps the top 512 finished 4-token groups plus the
+query's unfinished tail group.
+
+Page format (kvpool.PAGE_LAYOUT; one page = 256 positions of all 10 QSA layers), default (kvpool's env picks others):
+  k, v   [page, 256, layer, kv head, 128] u8     int4 codes, two per byte, low nibble = even dim, two's complement
+  ks, vs [page, 256, layer, kv head, 16] e4m3    scale per 16 dims: s = e4m3(amax / 7), code = clamp(rne(x / s), -7, 7)
+                                                 (s = 0 -> codes 0); value = code * s. K is stored after norm + RoPE.
+  ik  [page, 64, layer, 128] e4m3                indexer key of each finished group (mean of 4 raw keys, norm, RoPE at
+  iks [page, 64, layer] fp32                     the group's first position) / its scale amax / 448
+A code times its e4m3 scale has <= 7 significant bits, so K/V dequantize to bf16 exactly.
+Other formats (FMT, from kvpool's QW_KV_* / QW_IK): int4 scales per 8 dims (ks/vs [.., 32]); fp8 K or V (k/v [.., 256]
+e4m3, ks/vs [.., 1] fp32 power of two: exact in bf16 too); a Hadamard rotation of the int4 K / V rows in blocks of
+RK / RV dims before quantizing (q is rotated the same way, the output back: the normalized Sylvester matrix is its own
+inverse); bf16 indexer keys (ik bf16, no iks).
+
+Batch shape [B, n] (decode n = 1, verify n = k + 1, prefill B = 1): rows are sequence-major, row (b, t) is at position
+P0[b] + t (P0 [B] int32); tbl [B, W] int64 holds each sequence's page ids (kvpool Table.t rows); slots [B] int32. The unfinished group's raw indexer
+keys and the cos/sin at its first position live in slot pools itail [S, 3, 128] bf16 and irope [S, 2, 64] fp32
+(advanced by commit_tail, like common.commit_hist).
+
+API (W = {'q_norm', 'k_norm': [256], 'iq_norm', 'ik_norm': [128]}, the checkpoint's q_norm / k_norm /
+     indexer.q_layernorm / indexer.k_layernorm; pool = kvpool.KVPool.t, the page tensors by name)
+    write(k, v, ik, cos, sin, W, pool, layer, tbl, P0, itail, irope, slots)
+        k, v [B*n, 512] raw k_proj / v_proj outputs, ik [B*n, 128] raw indexer key (index_qk_proj[:, 512:]),
+        cos/sin [B*n, 64]: quantizes K/V into the pages and writes every indexer group finished by these rows
+    commit_tail(itail, irope, slots, ik, cos, sin, P0, counts=None)     advance the tail state by counts[b] tokens
+    sel = select(iq, cos, sin, W, pool, layer, tbl, P0, n, ng=None)
+        iq [B*n, 512] raw indexer queries; ng = groups to scan (>= the finished groups of every row; default reads
+        P0 from the device once) -> [B*n, 512] int32 selected group ids, ascending, -1 padded. Rows with
+        <= 512 finished groups don't need it (attention reads all their groups). Never holds the full score matrix:
+        queries go in waves of <= WAVE_BYTES of int64 sort keys, then torch.topk (radix select on the GPU).
+    o = attention(qg, cos, sin, W, pool, layer, tbl, P0, n, sel=None, dense=False, splits=None)
+        qg [B*n, 8192] raw q_proj output (per head: 256 query | 256 gate) -> o [B*n, 4096] bf16 = gated attention
+        output (the o_proj input). dense=True (prefill, every position <= 2050): causal over all tokens, 8 queries
+        share each K/V tile. Otherwise one query per program: its finished groups (all of them when <= 512, else
+        sel) in ascending order, then the tail group; split over `splits` programs (default: 8 for small batches).
+"""
+import torch
+import triton
+import triton.language as tl
+
+import kvpool
+import ref
+from .common import _I, mma, rne, sigmoid, to_bf16, to_e4m3
+
+NH, NKV, HD, ROT, IH, ID = 16, 2, 256, 64, 4, 128
+TOPK = 512  # groups (2,048 tokens)
+DENSE_MAX = 4 * TOPK + 2  # positions <= this see every earlier token
+WAVE_BYTES = 256 << 20
+# the configured formats as kernel constexprs: K / V format (0 int4, 1 fp8), int4 scale group, rotation blocks of the
+# stored int4 K / V (0 none), bf16 indexer keys (the tests swap this dict to run other formats)
+FMT = dict(KF=int(kvpool.KV_FMT['k'] == 'fp8'), VF=int(kvpool.KV_FMT['v'] == 'fp8'), GS=kvpool.KV_GS,
+           RK=kvpool.KV_ROT * (kvpool.KV_FMT['k'] == 'int4'), RV=kvpool.KV_ROT * (kvpool.KV_FMT['v'] == 'int4'),
+           IKB=int(kvpool.IK_FMT == 'bf16'))
+_ID, _IH, _IK_G = tl.constexpr(ID), tl.constexpr(IH), tl.constexpr(10 * ID)  # (indexer key row stride)
+
+
+@triton.jit
+def _fwht(x, M: tl.constexpr, R: tl.constexpr):
+    """x [M, 256] fp32 -> each block of R dims times the normalized R x R Sylvester Hadamard matrix (butterflies)."""
+    for i in tl.static_range(8):
+        if (1 << i) < R:
+            y = tl.permute(tl.reshape(x, [M, 128 >> i, 2, 1 << i]), (0, 1, 3, 2))
+            a, b = tl.split(y)
+            x = tl.reshape(tl.permute(tl.join(a + b, a - b), (0, 1, 3, 2)), [M, 256])
+    return x * (R ** -0.5)
+
+
+@triton.jit
+def _norm_rope(raw_ptr, w_ptr, cos_ptr, sin_ptr, rows, crow, D: tl.constexpr):
+    """RMSNorm (weight 1 + w) then rotate-half RoPE on the first 64 dims, for D-dim rows `rows` of raw_ptr whose
+    positions' cos/sin are rows `crow` -> fp32 [R, D]. Rotate-half loads the partner dims (d +- 32) instead of
+    moving registers."""
+    d = tl.arange(0, D)
+    x = tl.load(raw_ptr + rows[:, None] * D + d[None, :]).to(tl.float32)
+    rs = tl.rsqrt(tl.sum(x * x, 1) / D + 1e-6)[:, None]
+    pd = tl.where(d < 32, d + 32, d - 32)
+    xp = tl.load(raw_ptr + rows[:, None] * D + pd[None, :], mask=(d < 64)[None, :], other=0.).to(tl.float32)
+    wp = 1.0 + tl.load(w_ptr + pd, mask=d < 64, other=0.).to(tl.float32)
+    xp = tl.where((d < 32)[None, :], -xp, xp) * wp[None, :]
+    xn = x * (1.0 + tl.load(w_ptr + d).to(tl.float32))[None, :]
+    c = tl.load(cos_ptr + crow[:, None] * 64 + d[None, :], mask=(d < 64)[None, :], other=1.)
+    s = tl.load(sin_ptr + crow[:, None] * 64 + d[None, :], mask=(d < 64)[None, :], other=0.)
+    return (xn * c + xp * s) * rs
+
+
+@triton.jit
+def _store(x, ptr, sptr, tok, layer, j, F: tl.constexpr, GS: tl.constexpr):
+    """x fp32 [256] (one head row) -> the page format at token pool row tok: int4 codes (128 bytes) + e4m3 scales
+    (256 / GS), or (F = 1) e4m3 values + the power-of-two fp32 scale (the smallest 2^e > amax / 448)."""
+    if F == 0:
+        g = tl.reshape(x, [256 // GS, GS])
+        s = to_e4m3(tl.max(tl.abs(g), 1) / 7.0)
+        sf = s.to(tl.float32)
+        c = tl.where(sf[:, None] > 0, tl.minimum(tl.maximum(rne(g / sf[:, None]), -7.0), 7.0), 0.).to(tl.int32)
+        lo, hi = tl.split(tl.reshape(c, [128, 2]))
+        tl.store(ptr + tok * 2560 + layer * 256 + j * 128 + tl.arange(0, 128), ((lo & 15) | ((hi & 15) << 4)).to(tl.uint8))
+        tl.store(sptr + tok * (20 * 256 // GS) + (layer * 2 + j) * (256 // GS) + tl.arange(0, 256 // GS), s)
+    else:
+        a = (tl.max(tl.abs(x), 0) / 448.0).to(tl.uint32, bitcast=True)
+        s = ((a & 0x7F800000) + 0x00800000).to(tl.float32, bitcast=True)
+        tl.store(ptr + tok * 5120 + layer * 512 + j * 256 + tl.arange(0, 256), to_e4m3(x / s))
+        tl.store(sptr + tok * 20 + layer * 2 + j, s)
+
+
+@triton.jit
+def _write_kernel(k_ptr, v_ptr, ik_ptr, cos_ptr, sin_ptr, kw_ptr, ikw_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr, ikp_ptr,
+                  iks_ptr, layer, tbl_ptr, tw, p0_ptr, itail_ptr, its, irope_ptr, irs, slots_ptr, n,
+                  KF: tl.constexpr, VF: tl.constexpr, GS: tl.constexpr, RK: tl.constexpr, RV: tl.constexpr,
+                  IKB: tl.constexpr):
+    b, t = tl.program_id(0) // n, tl.program_id(0) % n
+    r = b * n + t
+    P0 = tl.load(p0_ptr + b)
+    pos = P0 + t
+    page = tl.load(tbl_ptr + b * tw + pos // 256)
+    tok = page * 256 + pos % 256
+    for j in tl.static_range(2):
+        rr = tl.full([1], r, tl.int32)
+        kx = _norm_rope(k_ptr, kw_ptr, cos_ptr, sin_ptr, rr * 2 + j, rr, 256)
+        if RK:
+            kx = _fwht(kx, 1, RK)
+        _store(tl.reshape(kx, [256]), kp_ptr, ks_ptr, tok, layer, j, KF, GS)
+        vx = tl.load(v_ptr + r * 512 + j * 256 + tl.arange(0, 256)).to(tl.float32)
+        if RV:
+            vx = tl.reshape(_fwht(tl.reshape(vx, [1, 256]), 1, RV), [256])
+        _store(vx, vp_ptr, vs_ptr, tok, layer, j, VF, GS)
+    if pos % 4 == 3:  # this token finishes group pos // 4: mean of the 4 raw keys, norm, RoPE at the group start
+        slot = tl.load(slots_ptr + b).to(tl.int64)
+        d = tl.arange(0, _ID)
+        pd = tl.where(d < 32, d + 32, d - 32)  # rotate-half partner dims
+        m = tl.zeros([_ID], tl.float32)
+        mp = tl.zeros([_ID], tl.float32)
+        for i in tl.static_range(4):
+            p = pos - 3 + i
+            src = tl.where(p >= P0, ik_ptr + (r - 3 + i) * _ID, itail_ptr + slot * its + (p % 4) * _ID)
+            m += tl.load(src + d).to(tl.float32)
+            mp += tl.load(src + pd).to(tl.float32)
+        m, mp = m / 4, mp / 4
+        start = pos - 3
+        cs = tl.where(start >= P0, cos_ptr + (r - 3) * 64, irope_ptr + slot * irs)
+        sn = tl.where(start >= P0, sin_ptr + (r - 3) * 64, irope_ptr + slot * irs + 64)
+        rs = tl.rsqrt(tl.sum(m * m, 0) / _ID + 1e-6)
+        mp = tl.where(d < 32, -mp, mp) * (1.0 + tl.load(ikw_ptr + pd).to(tl.float32))
+        xn = m * (1.0 + tl.load(ikw_ptr + d).to(tl.float32))
+        c = tl.load(cs + d, mask=d < 64, other=1.)
+        sv = tl.load(sn + d, mask=d < 64, other=0.)
+        key = (xn * c + tl.where(d < 64, mp, 0.) * sv) * rs
+        g = pos // 4
+        gpage = tl.load(tbl_ptr + b * tw + g // 64)
+        grow = gpage * 64 + g % 64
+        if IKB:
+            tl.store(ikp_ptr + grow * _IK_G + layer * _ID + d, to_bf16(key))
+        else:
+            sc = tl.maximum(tl.max(tl.abs(key), 0) / 448.0, 1e-30)
+            tl.store(ikp_ptr + grow * _IK_G + layer * _ID + d, to_e4m3(key / sc))
+            tl.store(iks_ptr + grow * 10 + layer, sc)
+
+
+def write(k, v, ik, cos, sin, W, pool, layer, tbl, P0, itail, irope, slots):
+    B = len(P0)
+    n = k.shape[0] // B
+    assert itail.stride(1) == ID and irope.stride(1) == 64 and tbl.stride(1) == 1
+    _write_kernel[(B * n,)](k.contiguous(), v.contiguous(), ik.contiguous(), cos.contiguous(), sin.contiguous(),
+                            W['k_norm'], W['ik_norm'], pool['k'], pool['ks'], pool['v'], pool['vs'], pool['ik'],
+                            pool.get('iks', pool['ik']), layer, tbl, tbl.stride(0), P0, itail, itail.stride(0), irope,
+                            irope.stride(0), slots, n, **FMT, num_warps=4)
+
+
+def commit_tail(itail, irope, slots, ik, cos, sin, P0, counts=None):
+    """itail[s] = raw indexer keys of the positions 4 * (end // 4) .. end - 1 (end = P0 + counts), irope[s] = cos / sin
+    at 4 * (end // 4) when that row is in this step; ik [B, n, 128], cos/sin [B, n, 64] (torch, graph-safe)."""
+    B, n = ik.shape[:2]
+    dev = ik.device
+    sl = slots.long()
+    cnt = torch.full((B,), n, device=dev) if counts is None else counts.long()
+    P0 = P0.long()
+    start = (P0 + cnt) // 4 * 4
+    q = start[:, None] + torch.arange(3, device=dev)  # [B, 3] positions of the new tail
+    new_rows = ik.gather(1, (q - P0[:, None]).clamp(0, n - 1)[:, :, None].expand(B, 3, ID))
+    old_rows = itail[sl].gather(1, (q % 4)[:, :, None].expand(B, 3, ID))
+    itail.index_copy_(0, sl, torch.where((q >= P0[:, None])[:, :, None], new_rows.to(itail.dtype), old_rows))
+    i = (start - P0).clamp(0, n - 1)
+    cs = torch.stack([cos[torch.arange(B, device=dev), i], sin[torch.arange(B, device=dev), i]], 1)
+    irope.index_copy_(0, sl, torch.where((start >= P0)[:, None, None], cs.to(irope.dtype), irope[sl]))
+
+
+@triton.jit
+def _score_kernel(iq_ptr, cos_ptr, sin_ptr, qw_ptr, ikp_ptr, iks_ptr, layer, tbl_ptr, tw, p0_ptr, key_ptr, n, NG, q0,
+                  BQ: tl.constexpr, BG: tl.constexpr, IKB: tl.constexpr):
+    """int64 sort keys [rows, NG] for the rows of one sequence: (score bits << 20) | (2^20 - 1 - group), -1 where the
+    group isn't finished yet. Scores are >= 0 (sum of ReLUs), so their fp32 bits order like the scores; the low bits
+    make ties pick the lower group."""
+    b = tl.program_id(2)
+    t = q0 + tl.program_id(1) * BQ + tl.arange(0, BQ)
+    tm = t < n
+    rows = b * n + tl.minimum(t, n - 1)
+    done = (tl.load(p0_ptr + b) + t + 1) // 4
+    g = tl.program_id(0) * BG + tl.arange(0, BG)
+    gm = g < NG
+    page = tl.load(tbl_ptr + b * tw + tl.minimum(g, NG - 1) // 64, mask=gm, other=0)
+    grow = page * 64 + g % 64
+    d = tl.arange(0, _ID)
+    k = tl.load(ikp_ptr + grow[None, :] * _IK_G + layer * _ID + d[:, None], mask=gm[None, :], other=0.).to(tl.bfloat16)
+    acc = tl.zeros([BQ, BG], tl.float32)
+    for h in tl.static_range(_IH):
+        q = _norm_rope(iq_ptr, qw_ptr, cos_ptr, sin_ptr, rows * _IH + h, rows, _ID)
+        acc += tl.maximum(mma(to_bf16(q), k, tl.zeros([BQ, BG], tl.float32)), 0.)
+    if IKB:
+        score = acc * 0.08838834764831845
+    else:
+        score = acc * (tl.load(iks_ptr + grow * 10 + layer, mask=gm, other=0.) * 0.08838834764831845)[None, :]
+    key = (score.to(tl.int32, bitcast=True).to(tl.int64) << 20) | (1048575 - g)[None, :]
+    key = tl.where(g[None, :] < done[:, None], key, -1)
+    tl.store(key_ptr + (t - q0)[:, None].to(tl.int64) * NG + g[None, :], key, mask=tm[:, None] & gm[None, :])
+
+
+def select(iq, cos, sin, W, pool, layer, tbl, P0, n, ng=None):
+    B = len(P0)
+    dev = iq.device
+    NG = int((P0.max() + n) // 4) if ng is None else ng  # ng: a fixed group count (decode graphs: no host read)
+    sel = torch.full((B * n, TOPK), -1, dtype=torch.int32, device=dev)
+    if NG == 0:
+        return sel
+    wave = max(16, min(n, WAVE_BYTES // (8 * NG * B)) // 16 * 16)
+    BQ, BG = 16, 64
+    for q0 in range(0, n, wave):
+        m = min(wave, n - q0)
+        keys = torch.empty(B, m, NG, dtype=torch.int64, device=dev)
+        _score_kernel[(triton.cdiv(NG, BG), triton.cdiv(m, BQ), B)](
+            iq.contiguous(), cos.contiguous(), sin.contiguous(), W['iq_norm'], pool['ik'],
+            pool.get('iks', pool['ik']), layer, tbl, tbl.stride(0), P0, keys, n, NG, q0, BQ=BQ, BG=BG, IKB=FMT['IKB'],
+            num_warps=4)
+        val, idx = keys.topk(min(TOPK, NG), -1)
+        idx = torch.where(val >= 0, idx, 1 << 30).sort(-1).values  # ascending group order; invalid ones last
+        part = torch.where(idx < (1 << 30), idx, -1).int()
+        sel.view(B, n, TOPK)[:, q0:q0 + m, :part.shape[-1]] = part
+    return sel
+
+
+@triton.jit
+def _tile(ptr, sptr, tok, valid, layer, j, F: tl.constexpr, GS: tl.constexpr):
+    """Dequantized K or V (page tensor ptr, scales sptr, format F / GS as _store) of kv head j for token pool rows
+    tok [64] -> bf16 [64, 256] (exact)."""
+    if F == 0:
+        c = tl.load(ptr + tok[:, None] * 2560 + layer * 256 + j * 128 + tl.arange(0, 128)[None, :],
+                    mask=valid[:, None], other=0).to(tl.int32)
+        lo = ((c & 15) ^ 8) - 8
+        hi = ((c >> 4) ^ 8) - 8
+        s = tl.load(sptr + tok[:, None] * (20 * 256 // GS) + (layer * 2 + j) * (256 // GS) +
+                    tl.arange(0, 256 // GS)[None, :], mask=valid[:, None], other=0.).to(tl.float32)
+        s = tl.reshape(tl.broadcast_to(s[:, :, None], [64, 256 // GS, GS]), [64, 256])
+        return (tl.interleave(lo, hi).to(tl.float32) * s).to(tl.bfloat16)
+    else:
+        c = tl.load(ptr + tok[:, None] * 5120 + layer * 512 + j * 256 + tl.arange(0, 256)[None, :],
+                    mask=valid[:, None], other=0.)
+        s = tl.load(sptr + tok * 20 + layer * 2 + j, mask=valid, other=0.)  # a power of two: exact in bf16
+        if _I:  # (the interpreter has no bf16 arithmetic)
+            return to_bf16(c.to(tl.float32) * s[:, None])
+        return c.to(tl.bfloat16) * s.to(tl.bfloat16)[:, None]  # (via fp32 it spills)
+
+
+@triton.jit
+def _block(q, acc, m_i, l_i, kp, ks, vp, vs, tok, ok, layer, j, KF: tl.constexpr, VF: tl.constexpr,
+           GS: tl.constexpr):
+    """One 64-token block of online softmax. ok [M, 64]: which (row, token) pairs are visible."""
+    k = _tile(kp, ks, tok, tl.max(ok.to(tl.int32), 0) > 0, layer, j, KF, GS)
+    s = mma(q, tl.trans(k), tl.zeros([q.shape[0], 64], tl.float32)) * 0.0625  # 256 ** -0.5
+    s = tl.where(ok, s, -float('inf'))
+    m_new = tl.maximum(m_i, tl.max(s, 1))
+    m_safe = tl.where(m_new == -float('inf'), 0., m_new)
+    alpha = tl.exp(m_i - m_safe)
+    p = tl.exp(s - m_safe[:, None])
+    v = _tile(vp, vs, tok, tl.max(ok.to(tl.int32), 0) > 0, layer, j, VF, GS)
+    acc = mma(to_bf16(p), v, acc * alpha[:, None])
+    return acc, m_new, l_i * alpha + tl.sum(p, 1)
+
+
+@triton.jit
+def _attn_kernel(qg_ptr, qn_ptr, cos_ptr, sin_ptr, qw_ptr, kp, ks, vp, vs, layer, tbl_ptr, tw, p0_ptr, sel_ptr, o_ptr,
+                 po_ptr, pm_ptr, n, NQB, DENSE: tl.constexpr, BQ: tl.constexpr, M: tl.constexpr, NS: tl.constexpr,
+                 KF: tl.constexpr, VF: tl.constexpr, GS: tl.constexpr, RK: tl.constexpr, RV: tl.constexpr):
+    """Program = (BQ queries of one sequence, kv head j, split). Rows r of the q tile: query r // 8, head 8j + r % 8."""
+    qb, j, sp = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    b = qb // NQB
+    t0 = (qb % NQB) * BQ
+    r = tl.arange(0, M)
+    qi = r // 8
+    rm = (qi < BQ) & (t0 + qi < n)
+    trow = b * n + tl.minimum(t0 + qi, n - 1)
+    P0 = tl.load(p0_ptr + b)
+    pos = P0 + tl.minimum(t0 + qi, n - 1)
+    # q: rows of 256 dims inside the [16 heads x 512] q_proj row: (row * 16 + head) * 2 is its index in 256-blocks
+    hrow = (trow * 16 + 8 * j + r % 8) * 2
+    if RK:  # K is stored rotated: q.k = (Hq).(Hk), Hq from attention() (normed, roped; in here it spills)
+        q = tl.load(qn_ptr + (hrow // 2)[:, None] * 256 + tl.arange(0, 256)[None, :])
+    else:
+        q = to_bf16(_norm_rope(qg_ptr, qw_ptr, cos_ptr, sin_ptr, hrow, trow, 256))
+    acc = tl.zeros([M, 256], tl.float32)
+    m_i = tl.full([M], -float('inf'), tl.float32)
+    l_i = tl.zeros([M], tl.float32)
+    i64 = tl.arange(0, 64)
+    if DENSE:
+        hi = tl.max(tl.where(rm, pos, 0), 0) + 1
+        for k0 in range(0, hi, 64):
+            p = k0 + i64
+            tok = tl.load(tbl_ptr + b * tw + p // 256, mask=p < hi, other=0) * 256 + p % 256
+            ok = (p[None, :] <= pos[:, None]) & rm[:, None]
+            acc, m_i, l_i = _block(q, acc, m_i, l_i, kp, ks, vp, vs, tok, ok, layer, j, KF, VF, GS)
+    else:
+        qpos = P0 + t0  # BQ == 1: one query (rows 8..15 are padding)
+        done = (qpos + 1) // 4
+        full = done <= 512
+        per = tl.cdiv(33, NS)
+        for blk in range(sp * per, tl.minimum(sp * per + per, 33)):
+            if blk < 32:
+                gi = blk * 16 + i64 // 4
+                if full:
+                    g = tl.where(gi < done, gi, -1)
+                else:
+                    g = tl.load(sel_ptr + (b * n + t0).to(tl.int64) * 512 + gi)
+                p = 4 * g + i64 % 4
+                valid = g >= 0
+            else:  # the unfinished tail group, up to and including the query
+                p = 4 * done + i64
+                valid = (i64 < 4) & (p <= qpos)
+            pc = tl.maximum(p, 0)
+            tok = tl.load(tbl_ptr + b * tw + pc // 256, mask=valid, other=0) * 256 + pc % 256
+            ok = valid[None, :] & rm[:, None]
+            acc, m_i, l_i = _block(q, acc, m_i, l_i, kp, ks, vp, vs, tok, ok, layer, j, KF, VF, GS)
+    d = tl.arange(0, 256)
+    if RV:  # V is stored rotated: un-rotate the (linear) accumulator
+        acc = _fwht(acc, M, RV)
+    if NS == 1:
+        o = acc / l_i[:, None]
+        gate = tl.load(qg_ptr + (hrow + 1)[:, None] * 256 + d[None, :], mask=rm[:, None], other=0.).to(tl.float32)
+        tl.store(o_ptr + (trow * 16 + 8 * j + r % 8)[:, None] * 256 + d[None, :], to_bf16(o * sigmoid(gate)),
+                 mask=rm[:, None])
+    else:
+        pr = ((trow * 16 + 8 * j + r % 8) * NS + sp)
+        tl.store(po_ptr + pr[:, None].to(tl.int64) * 256 + d[None, :], acc, mask=rm[:, None])
+        tl.store(pm_ptr + pr * 2, m_i, mask=rm)
+        tl.store(pm_ptr + pr * 2 + 1, l_i, mask=rm)
+
+
+@triton.jit
+def _combine_kernel(qg_ptr, po_ptr, pm_ptr, o_ptr, NS: tl.constexpr):
+    """Merge the NS split partials of one (row, head) and apply the sigmoid gate."""
+    rh = tl.program_id(0)  # row * 16 + head
+    s = tl.arange(0, NS)
+    m = tl.load(pm_ptr + (rh * NS + s) * 2)
+    l = tl.load(pm_ptr + (rh * NS + s) * 2 + 1)
+    mx = tl.max(m, 0)
+    w = tl.where(m == -float('inf'), 0., tl.exp(m - mx))
+    d = tl.arange(0, 256)
+    acc = tl.sum(tl.load(po_ptr + (rh * NS + s)[:, None].to(tl.int64) * 256 + d[None, :]) * w[:, None], 0)
+    gate = tl.load(qg_ptr + (rh * 2 + 1) * 256 + d).to(tl.float32)
+    tl.store(o_ptr + rh * 256 + d, to_bf16(acc / tl.sum(l * w, 0) * sigmoid(gate)))
+
+
+def dense_bq(f):
+    """Queries per dense tile: 8, or 4 with fp8 K / 8-dim scales (8 go over the shared memory or spill)."""
+    return 4 if f['KF'] or f['GS'] == 8 else 8
+
+
+def attention(qg, cos, sin, W, pool, layer, tbl, P0, n, sel=None, dense=False, splits=None):
+    B = len(P0)
+    rows = B * n
+    dev = qg.device
+    qg, cos, sin = qg.contiguous(), cos.contiguous(), sin.contiguous()
+    o = torch.empty(rows, NH * HD, dtype=torch.bfloat16, device=dev)
+    BQ = dense_bq(FMT) if dense else 1
+    NS = 1 if dense else (splits or (8 if rows < 64 else 1))
+    nqb = triton.cdiv(n, BQ)
+    po = torch.empty(rows * NH * NS, HD, device=dev) if NS > 1 else o
+    pm = torch.empty(rows * NH * NS, 2, device=dev) if NS > 1 else o
+    selp = sel if sel is not None else torch.zeros(1, dtype=torch.int32, device=dev)
+    f = {k: FMT[k] for k in ('KF', 'VF', 'GS', 'RK', 'RV')}
+    qn = qg
+    if f['RK']:
+        q = ref.rms_norm(qg.view(rows, NH, 2, HD)[:, :, 0].float(), W['q_norm'].float())
+        qn = kvpool.hadamard(ref.apply_rope(q, cos, sin), f['RK']).bfloat16().contiguous()
+    _attn_kernel[(B * nqb, NKV, NS)](qg, qn, cos, sin, W['q_norm'], pool['k'], pool['ks'], pool['v'], pool['vs'], layer,
+                                     tbl, tbl.stride(0), P0, selp, o, po, pm, n, nqb, DENSE=dense, BQ=BQ,
+                                     M=max(16, BQ * 8), NS=NS, **f, num_warps=8)
+    if NS > 1:
+        _combine_kernel[(rows * NH,)](qg, po, pm, o, NS=NS, num_warps=4)
+    return o
+
+
+VARIANTS = {'default': dict(KF=0, VF=0, GS=16, RK=0, RV=0, IKB=0), 'rot256': dict(KF=0, VF=0, GS=16, RK=256, RV=256, IKB=0),
+            'rot16 gs8': dict(KF=0, VF=0, GS=8, RK=16, RV=16, IKB=0),
+            'k fp8 v rot256 ik bf16': dict(KF=1, VF=0, GS=16, RK=0, RV=256, IKB=1),
+            'fp8': dict(KF=1, VF=1, GS=16, RK=0, RV=0, IKB=0)}
+
+
+def compile_cases():
+    pool = dict(kp='*u8', ks='*fp8e4nv', vp='*u8', vs='*fp8e4nv', layer='i32', tbl_ptr='*i64', tw='i32', p0_ptr='*i32')
+    for vn, f in VARIANTS.items():
+        tag = '' if vn == 'default' else f' [{vn}]'
+        types = {}
+        for n, F in (('k', f['KF']), ('v', f['VF'])):
+            types[n + 'p'], types[n + 's'] = ('*fp8e4nv', '*fp32') if F else ('*u8', '*fp8e4nv')
+        ik = '*bf16' if f['IKB'] else '*fp8e4nv'
+        yield ('qsa.write' + tag, _write_kernel,
+               dict(k_ptr='*bf16', v_ptr='*bf16', ik_ptr='*bf16', cos_ptr='*fp32', sin_ptr='*fp32', kw_ptr='*bf16',
+                    ikw_ptr='*bf16', kp_ptr=types['kp'], ks_ptr=types['ks'], vp_ptr=types['vp'], vs_ptr=types['vs'],
+                    ikp_ptr=ik, iks_ptr='*fp32', layer='i32', tbl_ptr='*i64', tw='i32', p0_ptr='*i32',
+                    itail_ptr='*bf16', its='i64', irope_ptr='*fp32', irs='i64', slots_ptr='*i32', n='i32'), f, 4)
+        yield ('qsa.score' + tag, _score_kernel,
+               dict(iq_ptr='*bf16', cos_ptr='*fp32', sin_ptr='*fp32', qw_ptr='*bf16', ikp_ptr=ik, iks_ptr='*fp32',
+                    layer='i32', tbl_ptr='*i64', tw='i32', p0_ptr='*i32', key_ptr='*i64', n='i32', NG='i32',
+                    q0='i32'), dict(BQ=16, BG=64, IKB=f['IKB']), 4)
+        at = dict(pool, **types, qg_ptr='*bf16', qn_ptr='*bf16', cos_ptr='*fp32', sin_ptr='*fp32', qw_ptr='*bf16', sel_ptr='*i32',
+                  o_ptr='*bf16', po_ptr='*fp32', pm_ptr='*fp32', n='i32', NQB='i32')
+        fa = {k: f[k] for k in ('KF', 'VF', 'GS', 'RK', 'RV')}
+        bq = dense_bq(f)
+        yield 'qsa.attn dense' + tag, _attn_kernel, at, dict(DENSE=True, BQ=bq, M=8 * bq, NS=1, **fa), 8
+        yield 'qsa.attn sparse' + tag, _attn_kernel, at, dict(DENSE=False, BQ=1, M=16, NS=1, **fa), 8
+        yield 'qsa.attn sparse split' + tag, _attn_kernel, at, dict(DENSE=False, BQ=1, M=16, NS=8, **fa), 8
+    yield 'qsa.combine', _combine_kernel, dict(qg_ptr='*bf16', po_ptr='*fp32', pm_ptr='*fp32', o_ptr='*bf16'), \
+        dict(NS=8), 4

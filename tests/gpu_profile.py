@@ -1,0 +1,299 @@
+"""GPU profile (one window, ~6-10 min with a warm Triton cache): where prefill and decode time goes. Stop prod first.
+  1. engine load + warm-up (timed: the first run on a machine also compiles every kernel, later runs load the cache)
+  2. prefill 8k: tok/s with the PLE table's pages evicted (cold SSD reads) and again warm (no profiler), then the
+     same 8k chunk loop under torch.profiler
+  3. decode after ~100 tokens: graph == eager for 32 greedy tokens (fails the script if not), graph and eager tok/s,
+     64 graph and 32 eager steps under torch.profiler (eager shows the per-kernel launch cost the graph removes)
+  4. prefill QW_PROF_LONG (131072) tokens under torch.profiler (PLE pages evicted first: cold), then decode after
+     it: graph and eager tok/s, 64 graph steps under torch.profiler
+  3b. batched decode: 4 different prompts, B = 1..4 rows per step (graphs), aggregate tok/s per B; and batch
+     invariance: one prompt in all 4 slots vs alone, greedy tokens equal and the first step's max |logit diff|
+  5. decode GEMV tile sweep: fp8.gemm at T = 1 on the decode shapes, each tile candidate timed in a CUDA graph of
+     100 calls -> µs and GB/s of weight read (picks fp8.tiles for small T); the same for moe.moe at T = 1 on layer
+     20's experts (moe.cfg for P <= 64)
+Each profiled region prints: wall time; GPU busy time (union of kernel intervals) and the GPU idle rest, i.e. host-side
+gaps; host sync calls and graph launches by name; the top kernels by GPU time; the top host ops by self CPU time.
+Chrome traces (chrome://tracing or ui.perfetto.dev) go to QW_PROF_DIR (default prof/, gitignored).
+Env: QW_MODEL, QWEN_EDIT (as prod), QW_CACHE_DIR (a scratch dir is fine).
+Run: PATH=$PWD/.venv/bin:$PATH python tests/gpu_profile.py"""
+import collections
+import os
+import sys
+import time
+
+import torch
+from torch.autograd import DeviceType
+from torch.profiler import ProfilerActivity, profile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+sys.path.insert(0, HERE)
+import engine  # noqa: E402
+from gpu_window_a import GiB, filler  # noqa: E402
+
+DIR = os.environ.get('QW_PROF_DIR', os.path.join(ROOT, 'prof'))
+LONG = int(os.environ.get('QW_PROF_LONG', 131072))
+SYNCS = ('cudaStreamSynchronize', 'cudaDeviceSynchronize', 'cudaEventSynchronize', 'cudaMemcpy', 'cudaGraphLaunch',
+         'cudaMemcpyAsync')
+
+
+def fail(msg):
+    print(f'\nGPU PROFILE FAILED: {msg}', flush=True)
+    sys.exit(1)
+
+
+def busy_us(iv):
+    """Length of the union of [start, end) intervals (µs)."""
+    tot, end = 0.0, -1.0
+    for a, b in sorted(iv):
+        if b > end:
+            tot += b - max(a, end)
+            end = b
+    return tot
+
+
+def region(name, fn, steps=1):
+    """fn() under torch.profiler; prints the breakdown (per step when steps > 1) and saves a chrome trace."""
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof:
+        t0 = time.perf_counter()
+        out = fn()
+        torch.cuda.synchronize()
+        wall = (time.perf_counter() - t0) * 1e6
+    ev = prof.events()
+    kern = [e for e in ev if e.device_type == DeviceType.CUDA]
+    busy = busy_us([(e.time_range.start, e.time_range.end) for e in kern])
+    calls = collections.Counter(e.name for e in ev if e.name in SYNCS)
+    per = f' per step (x{steps})' if steps > 1 else ''
+    print(f'\n== {name}: wall {wall / steps / 1e3:.3f} ms{per}, GPU busy {busy / steps / 1e3:.3f} ms '
+          f'({busy / wall:.0%}), GPU idle (host gaps) {(wall - busy) / steps / 1e3:.3f} ms; '
+          f'kernels {len(kern) / steps:.0f}{per}; calls{per}: ' +
+          ', '.join(f'{k} {v / steps:g}' for k, v in sorted(calls.items())), flush=True)
+    by = collections.defaultdict(lambda: [0.0, 0])
+    for e in kern:
+        b = by[e.name[:90]]
+        b[0] += e.time_range.end - e.time_range.start
+        b[1] += 1
+    print(f'   top kernels by GPU time{per}:  ms   share  count  avg µs')
+    for k, (t, n) in sorted(by.items(), key=lambda kv: -kv[1][0])[:25]:
+        print(f'   {t / steps / 1e3:9.3f}  {t / max(busy, 1e-9):5.1%}  {n / steps:5g}  {t / n:7.1f}  {k}')
+    print(f'   top host ops by self CPU time{per}:  ms  count')
+    cpu = [a for a in prof.key_averages() if a.self_cpu_time_total > 0]
+    for a in sorted(cpu, key=lambda a: -a.self_cpu_time_total)[:15]:
+        print(f'   {a.self_cpu_time_total / steps / 1e3:9.3f}  {a.count / steps:5g}  {a.key[:90]}')
+    os.makedirs(DIR, exist_ok=True)
+    path = os.path.join(DIR, name.replace(' ', '_') + '.json')
+    prof.export_chrome_trace(path)
+    print(f'   trace: {path}', flush=True)
+    return out
+
+
+def evict_ple(eng):
+    """Drop the PLE table's shard files from the page cache (no root needed): the next prefill reads them cold."""
+    for fd in set(eng.model.ple_table.fd):
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def start(eng, ids, max_tokens):
+    r = eng.request(None, max_tokens=max_tokens, prompt_ids=ids, temperature=0)
+    eng.start(r)
+    return r
+
+
+def prefill(eng, r):
+    while not eng.prefill_chunk(r):
+        pass
+    torch.cuda.synchronize()
+
+
+def decode(eng, r, n):
+    """n decode steps of r (done cleared: an early EOS doesn't end a timing loop) -> seconds."""
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    for _ in range(n):
+        r.done = False
+        eng.decode_step([r])
+    torch.cuda.synchronize()
+    return time.perf_counter() - t0
+
+
+def batched(eng, tok):
+    """3b: aggregate decode tok/s at B = 1..4 (distinct prompts, one slot each), then batch invariance."""
+    def launch(prompts):
+        rs = []
+        for k, ids in enumerate(prompts):
+            r = start(eng, ids, 4096)
+            prefill(eng, r)
+            eng.to_decode(r, k)
+            rs.append(r)
+        return rs
+
+    rs = launch([filler(tok, 100 + 7 * k, 10 + k) for k in range(4)])
+    for B in (1, 2, 3, 4):
+        decode_rows(eng, rs[:B], 8)  # (captures this B's graph)
+        n = 64
+        dt = decode_rows(eng, rs[:B], n)
+        print(f'3b batched decode B={B}: {B * n / dt:.1f} tok/s aggregate ({dt / n * 1e3:.2f} ms per step)', flush=True)
+    for r in rs:
+        eng.finish(r)
+    ids, runs = filler(tok, 120, 20), []
+    for B in (1, 4):  # the same prompt alone, then in all 4 slots: same positions, same tokens fed
+        rs = launch([ids] * B)
+        decode_rows(eng, rs, 1)
+        lg = eng.dec.lg[:B].clone()
+        decode_rows(eng, rs, 31)
+        runs.append((lg, [r.out[:33] for r in rs]))
+        for r in rs:
+            eng.finish(r)
+    (l1, (o1,)), (l4, o4) = runs
+    print(f'3b batch invariance: greedy rows of B=4 == alone for {sum(o == o1 for o in o4)}/4 (33 tokens); first '
+          f'batched step max |logit diff| vs alone {(l4 - l1).abs().max().item():.3g}', flush=True)
+
+
+def decode_rows(eng, rs, n):
+    """n batched decode steps of rs (done cleared) -> seconds."""
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    for _ in range(n):
+        for r in rs:
+            r.done = False
+        eng.decode_step(rs)
+    torch.cuda.synchronize()
+    return time.perf_counter() - t0
+
+
+def graph_us(fn, calls=100):
+    """µs per fn() call, timed as CUDA graph replays (no launch gaps)."""
+    fn()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        for _ in range(calls):
+            fn()
+    g.replay()
+    torch.cuda.synchronize()
+    t = time.perf_counter()
+    for _ in range(5):
+        g.replay()
+    torch.cuda.synchronize()
+    return (time.perf_counter() - t) / (5 * calls) * 1e6
+
+
+def moe_sweep(eng):
+    from kernels import moe
+    W = eng.model.E[20].k
+    x = torch.randn(1, 2048, device='cuda').bfloat16()
+    idx = torch.randperm(256, device='cuda')[:8].view(1, 8).int()
+    wts = torch.full((1, 8), 0.125, device='cuda')
+    mb = 8 * (W['w13'][0].numel() + W['s13'][0].numel() + W['w2'][0].numel() + W['s2'][0].numel()) / 1e6
+    cands = [moe.cfg(8), (16, 64, 64, 128, 4), (16, 32, 128, 128, 4), (16, 64, 128, 128, 4), (16, 32, 64, 128, 8),
+             (16, 64, 64, 128, 8), (16, 32, 32, 128, 4), (16, 16, 64, 128, 4)]
+    print(f'5 MoE sweep (T = 1, 8 experts, {mb:.1f} MB): tiles (BM, BN13, BN2, BK, warps): µs / GB/s; first = moe.cfg')
+    for c in cands:
+        us = graph_us(lambda: moe.moe(x, idx, wts, W, tile=c))
+        print(f'   {str(c):24} {us:7.1f} µs  {mb * 1e3 / us:5.0f} GB/s', flush=True)
+
+
+def gemv_sweep():
+    from kernels import fp8
+    shapes = {'dn qkv': (8192, 2048), 'dn z': (4096, 2048), 'dn out': (2048, 4096), 'shared gu': (1024, 2048),
+              'shared down': (2048, 512), 'dn a|b': (64, 2048), 'lm_head 64k rows': (65536, 2048)}
+    cands = [(16, 64, 128, 4), (16, 128, 128, 4), (16, 64, 64, 4), (16, 128, 64, 4), (16, 64, 256, 4),
+             (16, 64, 128, 8), (16, 128, 128, 8), (16, 256, 64, 8)]
+    print('\n5 GEMV sweep (T = 1, fp8): µs per call / GB/s; tiles (BT, BN, BK, warps); * = fp8.tiles(1)', flush=True)
+    print('   ' + ' ' * 18 + ''.join(f'{str(c[1:]):>16}' for c in cands))
+    x = torch.randn(1, 8192, device='cuda').bfloat16()
+    for name, (N, K) in shapes.items():
+        q = torch.randn(N, K, device='cuda').to(torch.float8_e4m3fn)
+        s, out, cells = torch.ones(N, device='cuda'), torch.empty(1, N, device='cuda').bfloat16(), []
+        for c in cands:
+            fp8.gemm(x[:, :K], q, s, out, tile=c)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                for _ in range(100):
+                    fp8.gemm(x[:, :K], q, s, out, tile=c)
+            g.replay()
+            torch.cuda.synchronize()
+            t = time.perf_counter()
+            for _ in range(5):
+                g.replay()
+            torch.cuda.synchronize()
+            us = (time.perf_counter() - t) / 500 * 1e6
+            cells.append(f'{us:7.1f}/{N * K / us / 1e3:5.0f}{"*" if c == fp8.tiles(1) else " "}')
+        print(f'   {name:18}' + ''.join(f'{c:>16}' for c in cells), flush=True)
+
+
+def main():
+    t0 = time.time()
+    eng = engine.Engine('cuda', cache_dir=None)  # no disk tier, no parked states: every prefill here runs cold
+    eng.park_auto = 0
+    if eng.dec is None:
+        fail('no kernel path (QW_KERNELS=0 or kernels not importable)')
+    print(f'engine up in {time.time() - t0:.0f} s, kernels: {eng.model.kernels}', flush=True)
+    print(f'1 warm-up {eng.warmup():.1f} s ({len(eng.dec.graphs)} decode graphs captured)', flush=True)
+    tok = eng.tok
+
+    # 2. prefill 8k
+    ids = filler(tok, 8192, 2)
+    for cold in (True, False):
+        if cold:
+            evict_ple(eng)
+        r = start(eng, ids, 1)
+        t = time.perf_counter()
+        prefill(eng, r)
+        print(f'2 prefill 8192: {8192 / (time.perf_counter() - t):.0f} tok/s ({"cold" if cold else "warm"} PLE '
+              f'pages, no profiler)', flush=True)
+        eng.finish(r)
+    r = start(eng, ids, 1)
+    region('prefill 8k', lambda: prefill(eng, r))
+    eng.finish(r)
+
+    # 3. decode short: graph == eager, tok/s, profile
+    ids = filler(tok, 100, 1)
+    outs = {}
+    for graph in (True, False):
+        eng.dec.graph = graph
+        r = start(eng, ids, 4096)
+        prefill(eng, r)
+        eng.to_decode(r, 0)
+        decode(eng, r, 32)
+        outs[graph] = list(r.out[:33])
+        n = 256 if graph else 64
+        mode = 'graph' if graph else 'eager'
+        print(f'3 decode after 100 tokens, {mode}: {n / decode(eng, r, n):.1f} tok/s', flush=True)
+        region(f'decode short {mode}', lambda: decode(eng, r, 64 if graph else 32), steps=64 if graph else 32)
+        eng.finish(r)
+    eng.dec.graph = True
+    if outs[True] != outs[False]:
+        fail(f'graph decode != eager decode (greedy, 33 tokens): {outs[True]} vs {outs[False]}')
+    print('3 graph decode == eager decode for 32 greedy tokens (+ the first): ok', flush=True)
+
+    batched(eng, tok)
+
+    # 4. long prefill, decode after it
+    ids = filler(tok, LONG, 2)
+    evict_ple(eng)
+    r = start(eng, ids, 1024)
+    t = time.perf_counter()
+    region(f'prefill {LONG // 1024}k', lambda: prefill(eng, r))
+    print(f'4 prefill {LONG}: {LONG / (time.perf_counter() - t):.0f} tok/s (incl. profiler overhead and trace '
+          f'export)', flush=True)
+    eng.to_decode(r, 0)
+    decode(eng, r, 4)  # (captures this context's indexer bucket)
+    print(f'4 decode after {LONG}, graph: {128 / decode(eng, r, 128):.1f} tok/s', flush=True)
+    region(f'decode {LONG // 1024}k graph', lambda: decode(eng, r, 64), steps=64)
+    eng.dec.graph = False
+    print(f'4 decode after {LONG}, eager: {32 / decode(eng, r, 32):.1f} tok/s', flush=True)
+    eng.dec.graph = True
+    eng.finish(r)
+    gemv_sweep()
+    moe_sweep(eng)
+    free, total = torch.cuda.mem_get_info()
+    print(f'\nVRAM: peak allocated {torch.cuda.max_memory_allocated() / GiB:.2f} GiB, free {free / GiB:.2f} of '
+          f'{total / GiB:.2f} GiB; decode graphs {sorted(k for k, g in eng.dec.graphs.items() if g is not None)}, '
+          f'failed captures {sorted(k for k, g in eng.dec.graphs.items() if g is None)}')
+    print(f'GPU PROFILE DONE in {(time.time() - t0) / 60:.1f} min')
+
+
+if __name__ == '__main__':
+    main()
