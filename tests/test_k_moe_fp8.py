@@ -9,7 +9,8 @@ import ref
 
 def test_fp8_gemm_matches_dequantized_math():
     torch.manual_seed(0)
-    for T, N, K in ((1, 40, 512), (37, 72, 256), (130, 136, 128)):
+    # GEMV (N <= 640; two K steps at K 1024, N not a multiple of BN), the decode MMA (N > 640), 37 / 130: prefill tiles
+    for T, N, K in ((1, 40, 512), (9, 42, 1024), (3, 648, 512), (37, 72, 256), (130, 136, 128)):
         x = torch.randn(T, K).bfloat16()
         w = torch.randn(N, K) * 0.05
         q, s = fp8.quant_w(w)
@@ -22,6 +23,20 @@ def test_fp8_gemm_matches_dequantized_math():
         # informational: the weight rounding itself, vs the self-noise of the bf16 inputs
         q_err, base = rel(want, x.float() @ w.T), noise(lambda a: a @ w.T, x.float())
         assert q_err < 0.04 and base < 0.01
+
+
+def test_fp8_gemm_decode_rows_match_t1():
+    """T <= 16 (decode batches, spec verify): every row bit for bit == that row alone at T = 1, so spec decoding and
+    batching don't change greedy output. GEMV (N <= 640) only: the interpreter's tl.dot (BLAS) doesn't keep the tensor
+    core's per-row sum order, so the MMA (N > 640) is checked on sm_120 by tests/gpu_fp8_exact.py."""
+    torch.manual_seed(0)
+    N, K = 40, 1024
+    x = torch.randn(16, K).bfloat16()
+    q, s = fp8.quant_w(torch.randn(N, K) * 0.05)
+    for dt in (torch.float32, torch.bfloat16):
+        alone = torch.cat([fp8.gemm(x[i:i + 1], q, s, out=torch.empty(1, N, dtype=dt)) for i in range(16)])
+        for T in range(2, 17):
+            assert torch.equal(fp8.gemm(x[:T], q, s, out=torch.empty(T, N, dtype=dt)), alone[:T]), (dt, T)
 
 
 def random_nvfp4(rows, cols, gen):
