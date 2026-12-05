@@ -186,11 +186,11 @@ def commit_tail(itail, irope, slots, ik, cos, sin, P0, counts=None):
 
 
 @triton.jit
-def _score_kernel(iq_ptr, cos_ptr, sin_ptr, qw_ptr, ikp_ptr, iks_ptr, layer, tbl_ptr, tw, p0_ptr, key_ptr, n, NG, q0,
-                  BQ: tl.constexpr, BG: tl.constexpr, IKB: tl.constexpr):
+def _score_kernel(iq_ptr, cos_ptr, sin_ptr, qw_ptr, ikp_ptr, iks_ptr, layer, tbl_ptr, tw, p0_ptr, key_ptr, kb, n, NG,
+                  q0, BQ: tl.constexpr, BG: tl.constexpr, IKB: tl.constexpr):
     """int64 sort keys [rows, NG] for the rows of one sequence: (score bits << 20) | (2^20 - 1 - group), -1 where the
     group isn't finished yet. Scores are >= 0 (sum of ReLUs), so their fp32 bits order like the scores; the low bits
-    make ties pick the lower group."""
+    make ties pick the lower group. kb: the key tensor's sequence stride ([B, m, NG])."""
     b = tl.program_id(2)
     t = q0 + tl.program_id(1) * BQ + tl.arange(0, BQ)
     tm = t < n
@@ -212,7 +212,8 @@ def _score_kernel(iq_ptr, cos_ptr, sin_ptr, qw_ptr, ikp_ptr, iks_ptr, layer, tbl
         score = acc * (tl.load(iks_ptr + grow * 10 + layer, mask=gm, other=0.) * 0.08838834764831845)[None, :]
     key = (score.to(tl.int32, bitcast=True).to(tl.int64) << 20) | (1048575 - g)[None, :]
     key = tl.where(g[None, :] < done[:, None], key, -1)
-    tl.store(key_ptr + (t - q0)[:, None].to(tl.int64) * NG + g[None, :], key, mask=tm[:, None] & gm[None, :])
+    tl.store(key_ptr + b.to(tl.int64) * kb + (t - q0)[:, None].to(tl.int64) * NG + g[None, :], key,
+             mask=tm[:, None] & gm[None, :])
 
 
 def select(iq, cos, sin, W, pool, layer, tbl, P0, n, ng=None):
@@ -229,8 +230,8 @@ def select(iq, cos, sin, W, pool, layer, tbl, P0, n, ng=None):
         keys = torch.empty(B, m, NG, dtype=torch.int64, device=dev)
         _score_kernel[(triton.cdiv(NG, BG), triton.cdiv(m, BQ), B)](
             iq.contiguous(), cos.contiguous(), sin.contiguous(), W['iq_norm'], pool['ik'],
-            pool.get('iks', pool['ik']), layer, tbl, tbl.stride(0), P0, keys, n, NG, q0, BQ=BQ, BG=BG, IKB=FMT['IKB'],
-            num_warps=4)
+            pool.get('iks', pool['ik']), layer, tbl, tbl.stride(0), P0, keys, keys.stride(0), n, NG, q0, BQ=BQ, BG=BG,
+            IKB=FMT['IKB'], num_warps=4)
         val, idx = keys.topk(min(TOPK, NG), -1)
         idx = torch.where(val >= 0, idx, 1 << 30).sort(-1).values  # ascending group order; invalid ones last
         part = torch.where(idx < (1 << 30), idx, -1).int()
@@ -409,7 +410,7 @@ def compile_cases():
                     itail_ptr='*bf16', its='i64', irope_ptr='*fp32', irs='i64', slots_ptr='*i32', n='i32'), f, 4)
         yield ('qsa.score' + tag, _score_kernel,
                dict(iq_ptr='*bf16', cos_ptr='*fp32', sin_ptr='*fp32', qw_ptr='*bf16', ikp_ptr=ik, iks_ptr='*fp32',
-                    layer='i32', tbl_ptr='*i64', tw='i32', p0_ptr='*i32', key_ptr='*i64', n='i32', NG='i32',
+                    layer='i32', tbl_ptr='*i64', tw='i32', p0_ptr='*i32', key_ptr='*i64', kb='i64', n='i32', NG='i32',
                     q0='i32'), dict(BQ=16, BG=64, IKB=f['IKB']), 4)
         at = dict(pool, **types, qg_ptr='*bf16', qn_ptr='*bf16', cos_ptr='*fp32', sin_ptr='*fp32', qw_ptr='*bf16', sel_ptr='*i32',
                   o_ptr='*bf16', po_ptr='*fp32', pm_ptr='*fp32', n='i32', NQB='i32')

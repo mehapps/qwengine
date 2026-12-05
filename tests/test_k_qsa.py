@@ -203,6 +203,20 @@ def test_long_context_selection_and_sparse_attention():
         check(f'sparse attention, 2200 context, splits={splits}', got, want, base)
 
 
+def test_batched_decode_selection():
+    """select over a decode batch (B = 2, n = 1, a fixed scan bucket as the decode graphs use) == each sequence alone:
+    every sequence's groups come from its own scores (the sort keys once all landed in sequence 0's rows)."""
+    gen = torch.Generator().manual_seed(4)
+    W, pool = weights(gen), make_pool(pages=34)
+    tbl = torch.arange(1, 33).view(2, 16)
+    P0 = torch.tensor([2300, 2700], dtype=torch.int32)
+    iq, cos, sin = torch.randn(2, 512, generator=gen).bfloat16(), torch.rand(2, 64), torch.rand(2, 64)
+    both = qsa.select(iq, cos, sin, W, pool, LAYER, tbl, P0, 1, ng=1024)
+    for b in range(2):
+        one = qsa.select(iq[b:b + 1], cos[b:b + 1], sin[b:b + 1], W, pool, LAYER, tbl[b:b + 1], P0[b:b + 1], 1, ng=1024)
+        assert torch.equal(both[b:b + 1], one) and int(both[b].max()) < (int(P0[b]) + 1) // 4, b
+
+
 def test_real_layer_4bit_error(tag='default'):
     """Layer 3 on captured activations: kernel (4-bit K/V) vs ref.qsa's attention in fp32 (informational: the 4-bit
     K/V error), and vs the same math on the dequantized pages (the kernel's own error)."""
