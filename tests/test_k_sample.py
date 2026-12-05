@@ -113,3 +113,36 @@ def test_reproducible_and_batch_independent():
     sample.count(counts, a)
     sample.count(counts, a)
     assert counts.sum() == 12 and (counts[torch.arange(6), a] == 2).all()
+
+
+def _fmix(h):  # murmur3 finalizer on uint32 values held in int64 (as the kernel's)
+    M = 0xFFFFFFFF
+    h ^= h >> 16
+    h = (h * 0x85EBCA6B) & M
+    h ^= h >> 13
+    h = (h * 0xC2B2AE35) & M
+    return h ^ (h >> 16)
+
+
+def test_noise_never_infinite():
+    """Regression: 24-bit uniforms rounded to u == 1 in fp32, the Gumbel noise was +inf and a random token won ~1.5% of
+    untruncated sampled steps (seen in prod as foreign-script junk mid-word). Find (step, token) pairs whose hash has all
+    top bits set (the old failure) and check a token 50 logits behind the leader never wins there."""
+    V, seed, M = 4096, 0, 0xFFFFFFFF
+    ids = torch.arange(V, dtype=torch.int64)
+    hits = []
+    for step in range(20000):
+        key = _fmix((step * 0x9E3779B1 + _fmix(seed)) & M)
+        h = _fmix((ids * 0x85EBCA77 + key) & M)
+        j = torch.nonzero((h >> 8) == (1 << 24) - 1).flatten()
+        if len(j) and j[0] != 0:
+            hits.append((step, int(j[0])))
+        if len(hits) == 3:
+            break
+    assert hits, 'no old-failure case in range: widen the search'
+    for step, j in hits:
+        x = torch.full((1, V), -50.0)
+        x[0, 0] = 0.0
+        t, tp, tk, mp, sd, st = params(1, seed=seed)
+        st[:] = step
+        assert sample.sample(x, t, tp, tk, mp, sd, st, sort=False).item() == 0, (step, j)

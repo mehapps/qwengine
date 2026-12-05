@@ -78,7 +78,9 @@ def _pick_kernel(x_ptr, temp_ptr, thr_ptr, seed_ptr, step_ptr, val_ptr, idx_ptr,
     temp = tl.load(temp_ptr + r)
     key = _fmix(tl.load(step_ptr + r).to(tl.uint32) * 0x9E3779B1 + _fmix(tl.load(seed_ptr + r).to(tl.uint32)))
     h = _fmix(v.to(tl.uint32) * 0x85EBCA77 + key)
-    u = ((h >> 8).to(tl.float32) + 0.5) * 5.960464477539063e-08  # (0, 1)
+    # 23 bits: (2^23 - 1) + 0.5 is exact in fp32, so u < 1 strictly. With 24 bits it rounded to 2^24, u == 1, and the
+    # noise was +inf: ~1.5% of sampled steps (no top-k/top-p cut) emitted a random vocab token.
+    u = ((h >> 9).to(tl.float32) + 0.5) * 1.1920928955078125e-07  # (0, 1)
     y = x / tl.where(temp > 0, temp, 1.0)
     noisy = tl.where(y >= tl.load(thr_ptr + r), y - tl.log(-tl.log(u)), -float('inf'))
     s = tl.where(temp > 0, noisy, x)
