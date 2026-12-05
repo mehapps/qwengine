@@ -1,22 +1,49 @@
 # Benchmarks
 
-Measured 2026-12-04 on one RTX 5090 (32 GB, sm_120), a 6-core host with 30 GB RAM and an NVMe SSD; torch 2.15.0+cu132,
-Triton 3.9. Model: Qwen4-35B-A3B, RadixArk NVFP4 build (4-bit routed experts) with OpenUncensored's edit applied at
-runtime, defaults from `ARCHITECTURE.md` (FP8 dense weights, 4-bit K/V cache, PLE table mmapped from the SSD, CUDA-graph
-decode, no speculative decoding yet). Single runs, greedy unless noted: expect a few percent of noise.
-Scripts: `tests/gpu_profile.py`, `tests/gpu_window_a.py`, `tests/gpu_window_b.py`, and the release gate.
+Measured 2026-12-04/05 on one RTX 5090 (32 GB, sm_120), a 6-core host with 30 GB RAM and an NVMe SSD; torch
+2.15.0+cu132, Triton 3.9. Model: Qwen4-35B-A3B, RadixArk NVFP4 build (4-bit routed experts) with OpenUncensored's edit
+applied at runtime, defaults from `ARCHITECTURE.md` (FP8 dense weights, 4-bit K/V cache, PLE table mmapped from the SSD,
+CUDA-graph decode, DFlash2 speculative decoding for requests decoding alone). Single runs, greedy unless noted: expect a
+few percent of noise. Rows measured on the production server over HTTP share the GPU with live traffic.
+Scripts: `tests/gpu_profile.py`, `tests/gpu_window_a.py`, `tests/gpu_window_b.py`, `tests/gpu_spec.py`,
+`tests/gpu_concurrency.py`, and the release gate.
 
 ## Decode (tok/s)
 
 | case | tok/s |
 |---|---|
-| 1 request, short context (after 100 tokens) | 120.6 |
-| 1 request, after a 128k prompt | 107.2 |
-| batch of 2 / 3 / 4 (aggregate, engine level) | 205.4 / 275.8 / 329.1 |
-| 4 concurrent requests through the HTTP server (574 tokens incl. prefill) | 174 |
+| 1 request, short context, HTTP, spec off (`tests/gpu_spec.py`, 2026-12-05) | 204–213 |
+| 1 request, short context (after 100 tokens), engine level, before the 12-05 kernel work | 120.6 |
+| 1 request, after a 128k prompt, before the 12-05 kernel work | 107.2 |
+| batch of 2 / 3 / 4 (aggregate, engine level), before the 12-05 kernel work | 205.4 / 275.8 / 329.1 |
+| 4 concurrent requests through the HTTP server (574 tokens incl. prefill), before the 12-05 kernel work | 174 |
 
-A batch of 4 gives the same greedy tokens as each request alone (4/4, identical first-step logits). Graph decode equals
-eager decode token for token. No speculative decoding yet (planned: DFlash2).
+The 2026-12-05 decode work (FP8 GEMV/MMA by weight width, per-pair MoE GEMV, ~1,520 -> ~700 launches per token) took a
+plain step from 8.6 to ~4.5 ms. Decode and spec-verify rows are bit-identical to the same row computed alone at T = 1
+(`tests/gpu_fp8_exact.py`, `tests/gpu_moe_exact.py`, `tests/gpu_decode_exact.py`). The 128k and batched rows were not
+re-measured after it. Graph decode equals eager decode token for token.
+
+## Speculative decoding (DFlash2, `tests/gpu_spec.py`, HTTP, one request at a time)
+
+| prompt | spec off | spec on | tokens / verify step | drafts kept |
+|---|---|---|---|---|
+| code (320 tokens) | 213 tok/s | 440 tok/s (2.07x) | 4.78 | 73% |
+| prose (148 tokens) | 204 tok/s | 224 tok/s (1.10x) | 1.17 | 42% |
+| tool call (host-sampled: no speculation) | 209 tok/s | 222 tok/s | – | – |
+
+Measured 2026-12-05 (before that day's decode work: code 114 -> 145, prose 112 -> 118). Output is identical with
+speculation on and off (greedy, and seeded sampling at T 0.8). The gate picks how many of the drafter's 7 drafts to
+verify (a stopping rule over widths 1..7) from learned costs, in plain steps of ~4.5 ms: drafter 0.5, verify fit 0.9;
+samples taken while a CUDA graph was captured are not learned. It keeps speculation from being slower than plain
+decode. On real traffic (first ~8 h after the change) it averaged ~3.8 tokens per round. Batched steps run plain.
+`QW_SPEC=0` turns it off.
+
+## Concurrency (`tests/gpu_concurrency.py`, batch of up to 4)
+
+18–20 pairs per run (last run 2026-12-05, after the decode work) of a long request (~34k / 60k tokens) running alongside
+another (~17k / 20k / 34k), each compared with the same request alone: every answer kept all 8 planted codes, with no text from the other request and no junk. The request that
+joins a running decode sometimes words its answer differently than alone (a batch rounds differently from one row, which
+can flip a greedy near-tie), so the check is on content, not exact text.
 
 ## Prefill and time to first token
 
@@ -24,8 +51,9 @@ eager decode token for token. No speculative decoding yet (planned: DFlash2).
 |---|---|
 | 54k-token prompt, cold | 5.5 s (~9.8k tok/s) |
 | 234k-token prompt, cold | 24.5 s (~9.6k tok/s) |
-| 178k-token prompt (release gate) | 19 s |
+| 178k-token prompt (release gate) | 19 s (17 s on 2026-12-05) |
 | ~942k-token prompt (1M needle test) | 136 s (~6.9k tok/s) |
+| 717k / 959k-token prompt, drafter loaded (HTTP) | 92 s (~7.8k tok/s) / 140 s (~6.8k tok/s), needle found, 0 OOMs |
 | 8k-token prompt | 2.3 s (~3.6k tok/s; fixed costs dominate short prompts) |
 | 16.7-megapixel image (65,536 patches), TTFT | 5.4–11.3 s (document / noise image, two runs) |
 
@@ -55,12 +83,15 @@ chunk boundaries (logits and greedy tokens).
 |---|---|
 | GSM8K, first 100 test questions, greedy, thinking off | 99/100 |
 | tool calls (8 prompts, `tool_choice: auto`), thinking off / on | 8/8 / 8/8 |
+| long-range recall: a code word in 4 number-dense 60k documents and 2 prose 200k documents (HTTP) | 6/6 |
 | `ref.py` (fp32 reference) vs transformers `qwen4_moe`, 6 prompts | max per-layer rel. error 1.1e-6, logit KL ≤ 1.2e-6, top-1 100% |
 | NVFP4 checkpoint (+ FP8 PLE) vs Qwen's BF16, 6 prompts, teacher-forced | mean KL 0.469, median 0.049, top-1 84.0% |
 | same with the edit on both sides | mean KL 0.472, median 0.044, top-1 82.3% |
 
-The NVFP4 drift comes from the checkpoint's 4-bit experts (being investigated: `oracle/ablate.py`). Our own FP8 dense
-weights and 4-bit K/V add drift on top of it, measured on CPU against `ref.py` in `tests/test_model_kv.py`.
+Most of the NVFP4 drift comes from the checkpoint's 4-bit experts (BF16 experts: mean KL 0.234 / top-1 88.7%; Qwen's FP8
+scheme: 0.287 / 88.0%), but these 6 prompts are very sensitive: a perturbation below BF16 rounding already gives
+0.085–0.15 / 90–94%. FP8 experts in the 12 most sensitive layers (+4.2 GB) only reach 0.405 / 84.9%. Our own FP8 dense
+weights and 4-bit K/V add drift on top, measured on CPU against `ref.py` in `tests/test_model_kv.py`.
 
 ## PLE n-gram table on the SSD (CPU gather, measured on CPU)
 
