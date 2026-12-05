@@ -90,10 +90,10 @@ def test_moe_random_weights_decode_and_prefill_tiles():
     gen = torch.Generator().manual_seed(0)
     W = fake_experts(gen)
     used = torch.arange(0, moe.E, 23)
-    for T in (1, 3, 9):  # P = 8, 24 (BM 16), 72 (BM 64)
+    for T in (1, 3, 17):  # P = 8, 24 (per-pair GEMV), 136 (BM 64 MMA tiles)
         x = (torch.randn(T, 2048, generator=gen) * 0.5).bfloat16()
         idx = torch.stack([used[torch.randperm(len(used), generator=gen)[:8]] for _ in range(T)])
-        if T == 9:
+        if T == 17:
             idx[:, 0] = used[0]  # one expert shared by all tokens (a multi-row block)
         wts = torch.rand(T, 8, generator=gen)
         wts /= wts.sum(-1, keepdim=True)

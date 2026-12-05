@@ -5,9 +5,11 @@ NVFP4 layout as stored (ref.Checkpoint.nvfp4): e2m1 codes two per byte, low nibb
 bits, so it is exactly a bf16: the kernels dequantize to bf16 with no rounding and apply weight_scale_2 to the fp32
 accumulator. The only rounding beyond fp32 sums is the bf16 activations (x, and act between the two GEMMs).
 
-The (token, slot) pairs are sorted by expert and cut into blocks of BM rows of one expert (prefill, BM 64); decode
-(<= 64 pairs, BM 16) gives each pair its own block instead, with no sort. No atomics: w2 writes each pair's output,
-combine sums a token's 8 in slot order (deterministic: bit-identical runs, needed for warm == cold).
+Prefill: the (token, slot) pairs are sorted by expert and cut into blocks of BM rows of one expert (tensor cores).
+Decode (T <= 16: batches, spec verify): a CUDA-core GEMV per pair, no sort; a token's result never depends on the
+other rows, so verify / batched rows are bit for bit T = 1 (tests/gpu_moe_exact.py), and it is ~2-4x faster than
+BM 16 MMA tiles (one valid row of 16). No atomics: w2 writes each pair's output, combine sums a token's 8 in slot
+order (deterministic: bit-identical runs, needed for warm == cold).
 
 API
     W = stack(get, layer)            -> dict of stacked weights (get(name) -> tensor, e.g. ref.Checkpoint.raw);
@@ -16,9 +18,12 @@ API
     out = moe(x, idx, wts, W, tile=None)
                                      x [T, 2048] bf16, idx [T, 8] int (router top-8), wts [T, 8] fp32 (renormalized)
                                      -> fp32 [T, 2048] = sum_k wts[t, k] * expert_{idx[t, k]}(x[t]) (no shared expert,
-                                     no edit: the caller adds those); tile overrides cfg (GPU tile sweeps)
+                                     no edit: the caller adds those); tile forces the prefill tiles (GPU tile sweeps)
     idx, wts = route(lg)             lg [T, 256] fp32 router logits -> idx [T, 8] int32 (top 8, descending; ties: the
-                                     lower expert), wts [T, 8] fp32 = their softmax (= softmax over all, renormalized)
+                                     lower expert), wts [T, 8] fp32 = their softmax (= softmax over all, renormalized);
+                                     lg's rows may be strided (a column view of a fused router GEMM)
+    y = pairs(x, idx, W)             decode (T * 8 <= DECODE) without the combine: y [T * 8, 2048] fp32 unweighted
+                                     expert outputs (row 8 t + k); the caller combines (common.moe_out: one launch)
 The caller does the router GEMM and the shared expert (fp8.gemm).
 """
 import torch
@@ -72,6 +77,54 @@ def _wtile(w_ptr, s_ptr, n, k0, ldw, lds, BK: tl.constexpr):
 
 
 @triton.jit
+def _wpair(w_ptr, s_ptr, n, k0, ldw, lds, BK: tl.constexpr):
+    """Weight rows n, elements k0..k0+BK as fp32 (even elements, odd elements), each [BN, BK // 2] (exact)."""
+    j = k0 // 2 + tl.arange(0, BK // 2)
+    q = tl.load(w_ptr + n[:, None] * ldw + j[None, :])
+    s = tl.load(s_ptr + n[:, None] * lds + (j // 8)[None, :]).to(tl.float32)
+    return e2m1(q & 15) * s, e2m1(q >> 4) * s
+
+
+@triton.jit
+def _w13_gemv(x_ptr, idx_ptr, w_ptr, s_ptr, g_ptr, act_ptr,
+              BN: tl.constexpr, BK: tl.constexpr, H: tl.constexpr, NI: tl.constexpr):
+    """Decode: one (token, slot) pair per program, no tensor cores; a pair's result never depends on the others."""
+    p = tl.program_id(1)
+    e = tl.load(idx_ptr + p).to(tl.int64)
+    n = tl.program_id(0) * BN + tl.arange(0, BN)
+    we = w_ptr + e * (2 * NI * H // 2)
+    se = s_ptr + e * (2 * NI * H // 16)
+    xe = x_ptr + (p // 8) * H + 2 * tl.arange(0, BK // 2)
+    ag = tl.zeros([BN, BK // 2], tl.float32)
+    au = tl.zeros([BN, BK // 2], tl.float32)
+    for k0 in range(0, H, BK):
+        x0 = tl.load(xe + k0).to(tl.float32)[None, :]
+        x1 = tl.load(xe + k0 + 1).to(tl.float32)[None, :]
+        g0, g1 = _wpair(we, se, n, k0, H // 2, H // 16, BK)
+        ag += g0 * x0 + g1 * x1
+        u0, u1 = _wpair(we, se, n + NI, k0, H // 2, H // 16, BK)
+        au += u0 * x0 + u1 * x1
+    a = silu(tl.sum(ag, 1) * tl.load(g_ptr + 2 * e)) * (tl.sum(au, 1) * tl.load(g_ptr + 2 * e + 1))
+    tl.store(act_ptr + p * NI + n, to_bf16(a))
+
+
+@triton.jit
+def _w2_gemv(act_ptr, idx_ptr, w_ptr, s_ptr, g_ptr, y_ptr,
+             BN: tl.constexpr, BK: tl.constexpr, H: tl.constexpr, NI: tl.constexpr):
+    p = tl.program_id(1)
+    e = tl.load(idx_ptr + p).to(tl.int64)
+    n = tl.program_id(0) * BN + tl.arange(0, BN)
+    we = w_ptr + e * (H * NI // 2)
+    se = s_ptr + e * (H * NI // 16)
+    ae = act_ptr + p * NI + 2 * tl.arange(0, BK // 2)
+    acc = tl.zeros([BN, BK // 2], tl.float32)
+    for k0 in range(0, NI, BK):
+        w0, w1 = _wpair(we, se, n, k0, NI // 2, NI // 16, BK)
+        acc += w0 * tl.load(ae + k0).to(tl.float32)[None, :] + w1 * tl.load(ae + k0 + 1).to(tl.float32)[None, :]
+    tl.store(y_ptr + p.to(tl.int64) * H + n, tl.sum(acc, 1) * tl.load(g_ptr + e))
+
+
+@triton.jit
 def _w13_kernel(x_ptr, pair_ptr, be_ptr, b0_ptr, b1_ptr, w_ptr, s_ptr, g_ptr, act_ptr,
                 BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, H: tl.constexpr, NI: tl.constexpr):
     b = tl.program_id(1)
@@ -116,11 +169,11 @@ def _w2_kernel(act_ptr, pair_ptr, be_ptr, b0_ptr, b1_ptr, w_ptr, s_ptr, g_ptr, y
 
 
 @triton.jit
-def _route_kernel(lg_ptr, idx_ptr, w_ptr, T, BT: tl.constexpr):
+def _route_kernel(lg_ptr, idx_ptr, w_ptr, T, sl, BT: tl.constexpr):
     t = tl.program_id(0) * BT + tl.arange(0, BT)
     tm = t < T
     e = tl.arange(0, _E)
-    v = tl.load(lg_ptr + t[:, None] * _E + e[None, :], mask=tm[:, None], other=0.)
+    v = tl.load(lg_ptr + t[:, None] * sl + e[None, :], mask=tm[:, None], other=0.)
     j = tl.arange(0, 8)
     val = tl.zeros([BT, 8], tl.float32)
     ids = tl.zeros([BT, 8], tl.int32)
@@ -140,31 +193,51 @@ def route(lg):
     T = lg.shape[0]
     idx = torch.empty(T, 8, dtype=torch.int32, device=lg.device)
     wts = torch.empty(T, 8, device=lg.device)
-    _route_kernel[(triton.cdiv(T, 16),)](lg.contiguous(), idx, wts, T, BT=16, num_warps=4)
+    # one row per warp: 1.5 vs 4.3 us at T = 1 (BT 16, 4 warps), same bits on sm_120; a row never sees the others
+    assert lg.stride(1) == 1  # (rows may be strided: a column view of a fused router GEMM)
+    _route_kernel[(T,)](lg, idx, wts, T, lg.stride(0), BT=1, num_warps=1)
     return idx, wts
 
 
 def cfg(P):
-    """(BM, BN13, BN2, BK, num_warps) for P routed pairs: decode = narrow tiles, many programs and 128-byte row reads
-    (bandwidth bound); BK = weight elements per K step (BK / 2 packed bytes, BK / 16 scales)."""
-    return (16, 32, 64, 128, 4) if P <= 64 else (64, 64, 64, 128, 4)  # (16, 16, 64, 256): 25% slower on the GPU
+    """(BM, BN13, BN2, BK, num_warps) of the prefill tiles (P > DECODE pairs); BK = weight elements per K step."""
+    return (64, 64, 64, 128, 4)
+
+
+DECODE = 128  # pairs: T <= 16 (batched decode, spec verify) takes the per-pair GEMV
+GEMV = (8, 256, 32, 256, 4, 4)  # BN13, BK13, BN2, BK2, warps13, warps2; GPU sweep: BN / BK / warps within ~5%
+
+
+def gemv(x, idx, wts, W):
+    T = x.shape[0]
+    return (pairs(x, idx, W).view(T, 8, H) * wts.view(T, 8, 1).float()).sum(1)
+
+
+def pairs(x, idx, W):
+    """Decode path without the combine: -> y [T * 8, 2048] fp32, row 8 t + k = expert idx[t, k] of x[t] (unweighted)."""
+    T = x.shape[0]
+    P = T * 8
+    BN13, BK13, BN2, BK2, nw13, nw2 = GEMV
+    act = torch.empty(P, NI, dtype=torch.bfloat16, device=x.device)
+    y = torch.empty(P, H, dtype=torch.float32, device=x.device)
+    i = idx.reshape(-1).int()
+    _w13_gemv[(NI // BN13, P)](x.contiguous(), i, W['w13'], W['s13'], W['g13'], act, BN=BN13, BK=BK13, H=H, NI=NI,
+                               num_warps=nw13)
+    _w2_gemv[(H // BN2, P)](act, i, W['w2'], W['s2'], W['g2'], y, BN=BN2, BK=BK2, H=H, NI=NI, num_warps=nw2)
+    return y
 
 
 def moe(x, idx, wts, W, tile=None):
     T = x.shape[0]
     P = T * 8
+    if P <= DECODE and tile is None:
+        return gemv(x, idx, wts, W)
     BM, BN13, BN2, BK, nw = tile or cfg(P)
-    if P <= 64:  # decode: one block per (token, slot) pair, no sort (~20 fewer launches; a repeated expert is read
-        # once per pair, which only happens across tokens of a small batch)
-        n_blk = P
-        be, b0 = idx.reshape(-1).int(), torch.arange(P, dtype=torch.int32, device=x.device)
-        b1, pair = b0 + 1, b0
-    else:
-        flat = idx.reshape(-1)
-        sorted_e, pair = flat.sort(stable=True)
-        n_blk = min(E, P) + P // BM
-        be, b0, b1 = blocks(sorted_e, BM, n_blk)
-        pair = pair.int()
+    flat = idx.reshape(-1)
+    sorted_e, pair = flat.sort(stable=True)
+    n_blk = min(E, P) + P // BM
+    be, b0, b1 = blocks(sorted_e, BM, n_blk)
+    pair = pair.int()
     act = torch.empty(P, NI, dtype=torch.bfloat16, device=x.device)
     y = torch.empty(P, H, dtype=torch.float32, device=x.device)
     x = x.contiguous()
@@ -177,10 +250,13 @@ def moe(x, idx, wts, W, tile=None):
 
 def compile_cases():
     t = dict(pair_ptr='*i32', be_ptr='*i32', b0_ptr='*i32', b1_ptr='*i32', w_ptr='*u8', s_ptr='*fp8e4nv', g_ptr='*fp32')
-    yield 'moe.route', _route_kernel, dict(lg_ptr='*fp32', idx_ptr='*i32', w_ptr='*fp32', T='i32'), dict(BT=16), 4
-    for P in (8, 4096):
-        BM, BN13, BN2, BK, nw = cfg(P)
-        yield (f'moe.w13 P={P}', _w13_kernel, dict(t, x_ptr='*bf16', act_ptr='*bf16'),
-               dict(BM=BM, BN=BN13, BK=BK, H=H, NI=NI), nw)
-        yield (f'moe.w2 P={P}', _w2_kernel, dict(t, act_ptr='*bf16', y_ptr='*fp32'),
-               dict(BM=BM, BN=BN2, BK=BK, H=H, NI=NI), nw)
+    yield 'moe.route', _route_kernel, dict(lg_ptr='*fp32', idx_ptr='*i32', w_ptr='*fp32', T='i32', sl='i32'), \
+        dict(BT=1), 1
+    BM, BN13, BN2, BK, nw = cfg(4096)
+    yield 'moe.w13', _w13_kernel, dict(t, x_ptr='*bf16', act_ptr='*bf16'), dict(BM=BM, BN=BN13, BK=BK, H=H, NI=NI), nw
+    yield 'moe.w2', _w2_kernel, dict(t, act_ptr='*bf16', y_ptr='*fp32'), dict(BM=BM, BN=BN2, BK=BK, H=H, NI=NI), nw
+    BN13, BK13, BN2, BK2, nw13, nw2 = GEMV
+    g = dict(idx_ptr='*i32', w_ptr='*u8', s_ptr='*fp8e4nv', g_ptr='*fp32')
+    yield ('moe.w13 gemv', _w13_gemv, dict(g, x_ptr='*bf16', act_ptr='*bf16'), dict(BN=BN13, BK=BK13, H=H, NI=NI),
+           nw13)
+    yield 'moe.w2 gemv', _w2_gemv, dict(g, act_ptr='*bf16', y_ptr='*fp32'), dict(BN=BN2, BK=BK2, H=H, NI=NI), nw2
