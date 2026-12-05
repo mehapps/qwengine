@@ -51,6 +51,7 @@ from kvpool import CACHE_DIR, SNAP_EVERY, KVPool, snap_next, weights_id
 MODEL_DIR = os.environ.get('QW_MODEL', os.path.expanduser('~/llm/models/Qwen4-35B-A3B-NVFP4'))
 CHUNK = int(os.environ.get('QW_CHUNK', 4096))
 SLOTS = int(os.environ.get('QW_MAX_BATCH', 4))       # sequences decoding together (decode slots)
+DEFAULT_MAX_TOKENS = 131072  # max_tokens None (the client set none): this, capped to the context the prompt leaves
 DISK_MIN = int(os.environ.get('QW_DISK_MIN', 2048))  # chats worth a disk copy (and snapshots) from this length
 PARK_AUTO = int(os.environ.get('QW_PARK_AUTO', 2))   # end-of-prompt states parked on the GPU (~62 MiB each), LRU
 SNAP_MIN = int(os.environ.get('QW_SNAP_MIN', 512))   # shorter prompts are cheaper to re-prefill: never parked
@@ -320,6 +321,8 @@ class Engine:
             images.append((px, g, int.from_bytes(hashlib.blake2b(raw, digest_size=8).digest(), 'little')))
             return g[1] * g[2] // 4
         ids = list(prompt_ids) if prompt_ids is not None else self._render(messages, tools, effort, tokens, starts)
+        if max_tokens is None:
+            max_tokens = max(1, min(DEFAULT_MAX_TOKENS, self.max_ctx - len(ids)))
         if len(ids) + max_tokens > self.max_ctx:
             raise BadRequest(f'prompt {len(ids)} + max_tokens {max_tokens} > context {self.max_ctx}')
         # SSD wear: only chats likely to continue (earlier assistant/tool turns, or tools) are worth a disk copy

@@ -518,7 +518,7 @@ def err(code, msg):
 UNSUPPORTED = ('ignore_eos', 'regex', 'ebnf', 'audio', 'web_search_options', 'logit_processor', 'echo', 'best_of',
                'suffix')  # (echo / best_of: /v1/completions; suffix: insertion, which the model wasn't trained for)
 MAX_N = 8
-DEFAULT_MAX_TOKENS = 4096
+FIT_RESERVE = 4096  # truncation 'auto' without max_tokens: room kept for the reply
 tool_name = lambda t: (t.get('function') or t.get('custom') or t).get('name') if isinstance(t, dict) else None
 
 
@@ -734,7 +734,7 @@ def parse(body):
     mt = g('max_completion_tokens') if g('max_completion_tokens') is not None else g('max_tokens')
     if mt is not None and int(mt) < 1:
         raise BadRequest('max_tokens must be >= 1')
-    kw = dict(max_tokens=int(mt or DEFAULT_MAX_TOKENS), temperature=temperature,
+    kw = dict(max_tokens=int(mt) if mt else None, temperature=temperature,  # None: engine.DEFAULT_MAX_TOKENS, capped
               top_p=top_p, top_k=max(int(g('top_k', 0)), 0), effort=effort, tools=tools,
               seed=None if seed is None else int(seed), prefill_text=no_think,  # (the reply starts as content)
               response_format=rf, stop=[x for x in stop if x] or None, spec=spec, logprobs=top if lp else None,
@@ -1341,7 +1341,7 @@ def fit(cb):
     """truncation 'auto': the messages without the fewest oldest turns (a user or assistant message plus the tool
     results after it; system / developer messages stay) such that prompt + max_tokens fits the context. The last turn
     always stays (if even that doesn't fit, the engine's 400 says so)."""
-    msgs, mt, memo = cb['messages'], int(cb.get('max_tokens') or DEFAULT_MAX_TOKENS), {}
+    msgs, mt, memo = cb['messages'], int(cb.get('max_tokens') or FIT_RESERVE), {}
     starts = [i for i, m in enumerate(msgs) if m.get('role') in ('user', 'assistant')]
     without = lambda k: msgs if k == 0 else \
         [m for i, m in enumerate(msgs) if i >= starts[k] or m.get('role') in ('system', 'developer')]
