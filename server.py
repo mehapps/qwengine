@@ -120,12 +120,16 @@ def timings(st):
     lookup + GPU fork or disk read), disk_* (disk state restore, pages read), prefill_chunk_s (this request's prefill chunks,
     incl. the end-of-prompt park), first_token_s (to_decode), ttft_s (arrival -> first token sampled), sync_write_s
     (disk writes on the scheduler thread during this request's start / prefill), step_max_s (longest decode step it was
-    in), src (cold | gpu | disk | disk+pages)."""
+    in), src (cold | gpu | disk | disk+pages), decode_s (first token -> done) and, with speculative decoding,
+    spec_rounds / spec_drafted / spec_kept / spec_tokens (verify steps, drafts verified, accepted, tokens emitted by
+    them) and spec_plain (plain steps)."""
     t = dict(st.get('tm', {}))
     arr, at = t.pop('arrive', None), t.pop('ttft_at', None)
     t.pop('submit', None)
     if arr and at:
         t['ttft_s'] = at - arr
+    if 'decode_s' in st:
+        t['decode_s'] = st['decode_s']
     t['src'] = 'cold' if not st.get('cached_tokens') else 'disk+pages' if t.get('disk_pages') else \
         'disk' if t.get('disk_state') else 'gpu'
     return {k: round(v, 4) if isinstance(v, float) else v for k, v in t.items()}
@@ -472,6 +476,11 @@ def metrics():
                  ooms=eng.ooms, slot_decoders=sum(d is not None for d in getattr(getattr(eng, 'bd', None), 'decs', ())),
                  vram_allocated_bytes=torch.cuda.memory_allocated() if torch.cuda.is_available() else 0,
                  batch_decoder=int(getattr(eng, 'batched', False)), vision_images=getattr(eng, 'vision_images', 0))
+    if getattr(eng, 'spec', None) is not None:
+        g.update({f'spec_{k}': v for k, v in eng.spec.n.items()})
+        import spec  # the learned cost model (gauges): plain step ms, drafter round and verify fit in plain steps
+        g.update(last_spec_plain_ms=1e3 * (eng.spec.t_plain or 0), last_spec_cost_draft=spec.DRF[0],
+                 last_spec_cost_fit=spec.FIT[0])
     lines = []
     for k, v in g.items():
         kind = 'gauge' if k.startswith('last_') or k in ('queue_depth', 'running', 'batch_size', 'slots',

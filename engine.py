@@ -101,7 +101,8 @@ class Request:
                  response_format=None, stop=None, stats=None, emit=None, prio=0, cancel=None, logprobs=None,
                  presence_penalty=0.0, frequency_penalty=0.0, repetition_penalty=1.0, logit_bias=None, min_p=0.0,
                  min_tokens=0, stop_ids=None, tool_force=None, one_call=False, tok=None, tools=None, keep=False,
-                 newest=None, **_):  # (spec, prediction: speculative decoding, phase 4)
+                 newest=None, spec=None, prediction=None, **_):
+        self.spec_on, self.pred, self.sp = spec is not False, list(prediction or ()), None  # sp: spec.Spec, when on
         self.ids, self.images, self.pos3 = ids, images, pos3  # images: [(pixels, grid, bytes hash)] in prompt order
         self.keys = cache_keys(ids, images)
         self.need, self.keep, self.newest = len(ids) + max_tokens, keep, newest
@@ -164,7 +165,13 @@ class Engine:
         # counting it as used would push the parked states out before every chunk); tests fake it
         self.mem_free = (lambda: torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved()
                          - torch.cuda.memory_allocated()) if self.dev.type == 'cuda' else None
-        self.spec = None                 # phase 4: the speculative decoder (decode_step hands it the step)
+        # speculative decoding (spec.Runner: DFlash2 + prompt copies; decode_step hands it the step). On by default on
+        # CUDA when the drafter weights are there; QW_SPEC=0 turns it off, QW_SPEC=1 forces it on (also on CPU)
+        import dflash2
+        import spec
+        want = os.environ.get('QW_SPEC', '1' if self.dev.type == 'cuda' else '0') != '0'
+        self.spec = spec.Runner(self) if want and os.path.exists(os.path.join(dflash2.PATH, 'model.safetensors')) \
+            else None
         grammar.compiler(self.tok)       # build the xgrammar vocab once at startup
 
     # ------------------------------------------------------------------ prefix cache: park / restore / snapshots
@@ -357,6 +364,7 @@ class Engine:
         r.seq = self._seq_from(r, tbl, P, st) if P else self._seq(tbl.t)
         if P < len(r.ids):  # start loading the first chunk's PLE rows from the SSD now (later chunks prefetch in _chunk)
             self.model.prefetch(r.seq, r.ids[P:P + self.chunk])
+        r.sp = self.spec.new(r, P) if self.spec is not None else None
         r.snap = self.pool.deepest(r.keys, P) if SNAP_EVERY and r.keep and self.pool.dir else 0
         self.drop_parked(r)  # a resumed preemption: its parked progress has done its job
 
@@ -416,7 +424,10 @@ class Engine:
             if len(r.feats):
                 sel = (r.pads >= a) & (r.pads < b)
                 img = (r.feats[sel.to(r.feats.device)], r.pads[sel] - a) if sel.any() else None
-            r.logits = m.forward(r.seq, ids[a:b], r.pos3[:, a:b], img)
+            r.logits = m.forward(r.seq, ids[a:b], r.pos3[:, a:b], img, taps=r.sp is not None)
+            if r.sp is not None:  # the drafter's context follows the prompt
+                r.logits, taps = r.logits
+                r.sp.prefill(taps, b - a)
             r.a = b
             if b < len(ids):  # cold PLE rows are SSD reads: overlap the next chunk's with this chunk's GPU work
                 m.prefetch(r.seq, ids[b:b + n])
@@ -482,26 +493,29 @@ class Engine:
             n += 1
         return n
 
-    def _step(self, r):
+    def _step(self, r, taps=None):
+        """Torch path decode step of r (taps: a dict for core's drafter taps)."""
         m, s = self.model, r.seq
         pos3 = torch.full((3, 1), s.rpos)
         x, emb, cos, sin, ple = m.prep(s, r.out[-1:], pos3)
         p = torch.full((1,), s.pos, device=self.dev)
-        lg = m.core(s, x, emb, cos, sin, p, decode=True)
+        lg = m.core(s, x, emb, cos, sin, p, decode=True, taps=taps)
         m.post(s, 1, pos3, ple)
         return lg
 
     NEUTRAL = (0.0, 1.0, 0, 0.0, 1.0, 0.0, 0.0, 0)  # device sampler of an on_host row: logits left as they are
 
+    def sampler(self, r):
+        """r's device sampler tuple (Decoder.step)."""
+        if r.on_host:
+            return self.NEUTRAL
+        pres, freq, rep = r.pen or (0.0, 0.0, 1.0)
+        return (float(r.temperature or 0), 1.0 if r.top_p is None else float(r.top_p), int(r.top_k or 0),
+                float(r.min_p or 0), float(rep), float(freq), float(pres), r.seed)
+
     def _step_k(self, reqs):
         """Kernel path: one batched step; device-sampled tokens are fed, on_host rows go through _take."""
-        rows = []
-        for r in reqs:
-            pres, freq, rep = r.pen or (0.0, 0.0, 1.0)
-            rows.append((r.slot, r.out[-1], self.NEUTRAL if r.on_host else (
-                float(r.temperature or 0), 1.0 if r.top_p is None else float(r.top_p), int(r.top_k or 0),
-                float(r.min_p or 0), float(rep), float(freq), float(pres), r.seed)))
-        lg, toks = self.dec.step(rows)
+        lg, toks = self.dec.step([(r.slot, r.out[-1], self.sampler(r)) for r in reqs])
         for r, t in zip(reqs, toks):
             if not r.on_host:
                 try:
@@ -522,7 +536,7 @@ class Engine:
         next turn renders the reply differently (reasoning, tool calls)."""
         if r.tbl is not None:
             self.pool.release(r.tbl)
-        r.tbl = r.seq = r.slot = r.feats = None
+        r.tbl = r.seq = r.slot = r.feats = r.sp = None
 
     # ------------------------------------------------------------------ sampling
     def _take(self, reqs, lg):
@@ -650,6 +664,22 @@ class Engine:
                 self.decode_step([r])
                 r.temperature = 0.7  # (same request, now sampled: the sort variant)
             self.finish(r)
+        if self.spec is not None and self.dec is not None:  # verify graphs of every width, greedy and sampled
+            r = self.request(None, max_tokens=4, prompt_ids=[1000 + i for i in range(37)], temperature=0, spec=False)
+            self.start(r)
+            while not self.prefill_chunk(r):
+                pass
+            self.to_decode(r, 0)
+            for n in range(2, model.VMAX + 1):
+                for sp in ((0.0, 1.0, 0, 0.0, 1.0, 0.0, 0.0, 0), (0.7, 0.9, 0, 0.0, 1.0, 0.0, 0.0, 0)):
+                    toks = [1000 + i for i in range(n)]
+                    self.dec.verify(0, toks, sp)
+                    self.dec.commit(0, toks, 1)
+            self.finish(r)
+            df = self.spec.df  # the drafter round's CUDA graphs (greedy, sampled)
+            if df.graph:
+                df.draft(df.state(), 1000, 7, 0.0)
+                df.draft(df.state(), 1000, 7, 0.7, noise=(0, 1))
         self._unpark(list(self.parked), disk=False)
         return time.time() - t0
 
