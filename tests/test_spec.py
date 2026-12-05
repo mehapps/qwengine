@@ -146,3 +146,39 @@ def test_plain_taps_buffered_in_order():
     sp.commit_plain(torch.full((1, 5, 4), 13.0))
     sp.commit(torch.full((2, 5, 4), 20.0), [7], [7, 9])
     assert seen[2] == [13.0] and seen[3] == [20.0, 20.0] and sp.npend == 0
+
+
+def _costs(ver, drf, fit):
+    old = dict(spec.VER), spec.DRF[0], spec.FIT[0]
+    spec.VER.clear()
+    spec.VER.update(ver)
+    spec.DRF[0], spec.FIT[0] = drf, fit
+    return old
+
+
+def test_gate_drafts_wide_when_plain_steps_are_cheap():
+    """2026-12-05 canary after the glue fusion: plain steps 2x faster, so in plain-step units the drafter round
+    learned 0.80 and verifies 1.38 x STEP. The old pick() tried width 1 first, which carries the whole drafter round
+    for one draft, found it under 1 token per plain step and stopped: drafter drafts were never verified (2 copy rounds
+    in 317 steps). Confident drafts must get a wide round; hopeless ones none."""
+    old = _costs({}, 0.80, 1.38)
+    try:
+        g = spec.Gate()
+        conf = [0.97, 0.96, 0.96, 0.95, 0.92, 0.9, 0.85]
+        m = g.pick(conf, 7)
+        assert m >= 4 and g.rate(conf, m, m) > 1.0, m
+        assert g.pick([0.3] * 7, 7) == 0
+        assert g.pick(conf, 2) <= 2
+    finally:
+        _costs(*old)
+
+
+def test_unmeasured_width_cost_from_nearest_measured():
+    old = _costs({1: 1.9}, 0.5, 1.4)
+    try:
+        assert abs(spec.cost('copy', 7) - (1.9 + spec.STEP[7] - spec.STEP[1])) < 1e-9
+        assert abs(spec.cost('draft', 1) - 2.4) < 1e-9
+        spec.VER.clear()
+        assert abs(spec.cost('copy', 3) - spec.STEP[3] * 1.4) < 1e-9
+    finally:
+        _costs(*old)

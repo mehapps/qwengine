@@ -35,13 +35,24 @@ STEP = (1.0, 1.35, 1.65, 1.9, 2.1, 2.3, 2.5, 2.75, 2.95, 3.15, 3.35, 3.55, 3.75,
 DRAFT = 0.6     # GPU canary 2026-12-04: rounds cost ~3.9 plain steps for ~4.9 tokens, above the byte estimates
 COPY_K = 15     # a copied span may verify up to 15 drafts (the drafter's block holds 7)
 # Measured on the live GPU by Runner (wall time / a plain step's): VER[n] = verify + commit of n drafts, DRF = a
-# drafter round, FIT = measured / STEP over every verify (scales widths not measured yet). Policies read cost().
+# drafter round, FIT = measured / STEP over every verify (scales widths when none is measured yet). Policies read
+# cost().
 VER, DRF, FIT = {}, [DRAFT], [1.0]
 
 
 def cost(kind, n):
-    """Relative cost of a round verifying n drafts ('copy': no drafter; 'draft': plus a drafter round)."""
-    v = 1.0 if n == 0 else VER.get(n, STEP[n] * FIT[0])
+    """Relative cost of a round verifying n drafts ('copy': no drafter; 'draft': plus a drafter round). A width not
+    measured yet: the nearest measured one plus STEP's difference (a round's excess over STEP is mostly fixed: host
+    work, commit, the drafter's context update), so a guess never inflates with the width and the gate tries it."""
+    if n == 0:
+        v = 1.0
+    elif n in VER:
+        v = VER[n]
+    elif VER:
+        m = min(VER, key=lambda k: (abs(k - n), k))
+        v = max(VER[m] + STEP[n] - STEP[m], 1.0)
+    else:
+        v = STEP[n] * FIT[0]
     return v + (DRF[0] if kind == 'draft' else 0.0)
 
 
@@ -112,14 +123,14 @@ class Copy:
         return sum(n >= e for e in self.EDGES)
 
     def best(self, b, mcap):
-        """-> (m, expected tokens per unit cost) for the best m in 0..mcap copied drafts."""
+        """-> (m, expected tokens) for the m in 0..mcap copied drafts with the most expected tokens per unit cost."""
         tok = reach = 1.0
-        best = (0, 1.0 / STEP[0])
+        best = (0, 1.0)
         for m in range(1, mcap + 1):
             reach *= self.c[b]
             tok += reach
-            if tok / cost('copy', m) > best[1]:
-                best = (m, tok / cost('copy', m))
+            if tok / cost('copy', m) > best[1] / cost('copy', best[0]):
+                best = (m, tok)
         return best
 
     def update(self, b, drafted, kept):
@@ -131,15 +142,17 @@ class Gate:
     """How many of the drafter's 7 drafts to verify, from its confidences conf_j = max softmax of the row d_j was
     drawn from (T = 1): a[b] = EMA of P(draft kept | drafts before it kept, conf in bin b). pick() is a stopping rule:
     widening from m verified drafts looks only at conf[0..m] (conf[m] depends on d_1..d_m, never on d_{m+1}), so the
-    cut cannot select on the drafted tokens and sampling stays exact. PRIOR: spec_eval.py's greedy acceptance per bin.
+    cut cannot select on the drafted tokens and sampling stays exact. It maximises expected tokens per unit cost of the
+    round over every width 1..7: the drafter round is shared by all widths, so wide rounds amortise it (a width-only-1
+    policy pays a whole drafter round per draft). PRIOR: spec_eval.py's greedy acceptance per bin.
     on: EMA of the expected tokens per unit cost of drafting rounds vs a plain step; below it the drafter is skipped
     except for a probe every `probe` rounds (so a prose -> code change turns it back on)."""
     EDGES = (0.2, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 0.95)
     # spec_eval.py gate (edited target, code / prose / tool greedy texts, 460 rows): 0 .09 .50 .53 .56 .62 .61 .79 .94
     PRIOR = (0.05, 0.1, 0.45, 0.5, 0.55, 0.6, 0.65, 0.8, 0.94)
 
-    def __init__(self, widths=(1, 3, 7), ema=0.05, probe=16):
-        self.widths, self.ema, self.probe, self.a = widths, ema, probe, list(self.PRIOR)
+    def __init__(self, ema=0.05, probe=16):
+        self.ema, self.probe, self.a = ema, probe, list(self.PRIOR)
         self.gain, self.idle = 1.5, 0
 
     def bin(self, c):
@@ -154,11 +167,13 @@ class Gate:
         return tok / cost('draft', w)
 
     def pick(self, conf, cap):
-        m, best = 0, 1.0 / STEP[0]
-        for w in self.widths:
-            if w > min(cap, len(conf)) or self.rate(conf, w, m) <= best:
-                break
-            m, best = w, self.rate(conf, w, w - 1)
+        """Take one more draft while some wider round beats stopping now (stopping at 0: a plain step after the drafter
+        round, which is already paid)."""
+        n = min(cap, len(conf))
+        m, here = 0, 1.0 / cost('draft', 0)
+        while m < n and max(self.rate(conf, w, m) for w in range(m + 1, n + 1)) > here:
+            m += 1
+            here = self.rate(conf, m, m)
         return m
 
     def want(self):
@@ -275,6 +290,7 @@ class Spec:
         self.st = df.state(start) if df is not None and enabled else None
         self.last = None  # (source, detail) of the last proposal, for commit()
         self.pend, self.npend = None, 0  # plain-step taps not yet in the drafter context (commit_plain)
+        self.flushed = 0  # rows propose() last appended from that buffer (Runner leaves such rounds out of DRF)
 
     def prefill(self, taps, n=None):
         """taps of the next prompt rows (n rows; taps may hold only the last ones: dflash2.extend)."""
@@ -291,16 +307,18 @@ class Spec:
         if not self.enabled or batch >= MAX_BATCH or cap <= 0:
             return [], None
         j, n = self.look.match()
-        copy = (0, 1.0 / STEP[0])
+        copy = (0, 1.0)  # (copied drafts, expected tokens)
         if j is not None:
             b = self.copy.bucket(n)
             copy = self.copy.best(b, min(cap, len(self.look.span(j, cap))))
+        self.flushed = 0
         if self.st is not None and (self.fixed or self.gate.want()):
-            self._flush()
+            self.flushed = self._flush()
             d = self.df.draft(self.st, x0, min(self.fixed or 7, cap), self.temperature, gen, noise)
             m = len(d.ids) if self.fixed else self.gate.pick(d.conf, min(7, cap))
             self.last = ('draft', d, m)
-            if m and (self.fixed or self.gate.rate(d.conf, m, m - 1) >= copy[1]):
+            # (the drafter round is paid either way: a copy instead would cost it too)
+            if m and (self.fixed or self.gate.rate(d.conf, m, m) >= copy[1] / (cost('copy', copy[0]) + DRF[0])):
                 q = None
                 if self.temperature > 0 and self.want_q:
                     q = torch.zeros(m, self.df.V).scatter_(1, d.cand[:m], d.q[:m])
@@ -353,9 +371,12 @@ class Spec:
         self._learn(0)
 
     def _flush(self):
-        if self.npend:
-            self.df.extend(self.st, self.pend[:self.npend])
+        """-> rows appended."""
+        n = self.npend
+        if n:
+            self.df.extend(self.st, self.pend[:n])
             self.npend = 0
+        return n
 
 
 class Runner:
@@ -376,8 +397,14 @@ class Runner:
         self.t_plain = None  # EMA wall time of a lone plain step (kernel path): the unit of cost()
         self.sync = torch.cuda.synchronize if m.dev.type == 'cuda' else (lambda: None)
 
+    def _caps(self, eng):
+        """CUDA graphs captured so far (target steps / verifies / commits, drafter rounds)."""
+        return len(eng.dec.graphs) + len(self.df.graphs)
+
     def _fit(self, kind, n, t):
-        """Learn cost() from wall times (kernel path only): t of a plain step, a drafter round or a verify of n."""
+        """Learn cost() from wall times (kernel path only): t of a plain step, a drafter round or a verify of n. The
+        caller leaves out steps that captured a graph (a new indexer bucket mid-request: ~100x a step), since one such
+        sample would set VER[n] for the process lifetime and the gate would never try width n again."""
         a = 0.1
         if kind == 'plain':
             self.t_plain = t if self.t_plain is None else self.t_plain + a * (t - self.t_plain)
@@ -404,28 +431,31 @@ class Runner:
             r = reqs[0]
             seed, pos = r.seed & 0x7FFFFFFFFFFFFFFF, r.seq.pos  # the device sampler's noise at each draft position
             noise = (seed, pos + 1) if r.temperature and r.temperature > 0 else None  # draft row j: gumbel at pos+1+j
-            t0 = time.perf_counter()
+            c0, t0 = self._caps(eng) if eng.dec is not None else 0, time.perf_counter()
             d, _ = r.sp.propose(r.out[-1], left=r.max_tokens - len(r.out), batch=1, noise=noise)
-            if eng.dec is not None and r.sp.last is not None and r.sp.last[0] == 'draft':  # (draft() ends synced)
+            # (draft() ends synced; a round that also appended many buffered plain rows isn't a drafter round's cost)
+            if eng.dec is not None and r.sp.last is not None and r.sp.last[0] == 'draft' and r.sp.flushed <= 8 \
+                    and self._caps(eng) == c0:
                 self._fit('draft', 0, time.perf_counter() - t0)
             if d:
                 return self._verify(eng, r, d)
             looked.add(id(r))
-        t0 = time.perf_counter()
+        c0, t0 = self._caps(eng) if eng.dec is not None else 0, time.perf_counter()
         self._plain(eng, reqs, looked)
-        if eng.dec is not None and len(reqs) == 1:  # (the step ends with its host sync)
+        if eng.dec is not None and len(reqs) == 1 and self._caps(eng) == c0:  # (the step ends with its host sync)
             self._fit('plain', 0, time.perf_counter() - t0)
 
     def _verify(self, eng, r, d):
         toks = [r.out[-1]] + d
         if eng.dec is not None:
-            t0 = time.perf_counter()
+            c0, t0 = self._caps(eng), time.perf_counter()
             _, sampled, taps = eng.dec.verify(r.slot, toks, eng.sampler(r))
             out = settle(d, sampled)
             eng.dec.commit(r.slot, toks, len(out))
             r.sp.commit(taps, d, out)
             self.sync()  # (one sync per round, so commit's GPU time is measured with it)
-            self._fit('verify', len(d), time.perf_counter() - t0)
+            if self._caps(eng) == c0:
+                self._fit('verify', len(d), time.perf_counter() - t0)
         else:
             out, taps = self._verify_torch(eng, r, toks, d)
             r.sp.commit(taps, d, out)
