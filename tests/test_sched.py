@@ -12,6 +12,8 @@ from fastapi.testclient import TestClient
 import server
 from test_batch_sched import FakeEngine
 
+assert server.priority_of({'priority': 10, 'extra_body': {'priority': 10}}) == 0  # default QW_PRIORITY=0: ignored
+server.PRIORITY = True  # the scenarios below test the priority queue itself
 server.eng = FakeEngine(slots=1)  # one slot: the old one-at-a-time scenarios, decodes and prefills never paused by priority
 server.sched = server.Scheduler(server.eng)
 LOG = server.eng.log

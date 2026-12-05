@@ -37,6 +37,7 @@ MIX_CHUNK = int(os.environ.get('QW_MIX_CHUNK', 2048))  # prefill chunk while dec
 SHORT_FIRST = os.environ.get('QW_SHORT_FIRST', '1') == '1'
 SHORT_MAX = int(os.environ.get('QW_SHORT_MAX', 16384))
 SHORT_MIX = int(os.environ.get('QW_SHORT_MIX', 8192))
+PRIORITY = os.environ.get('QW_PRIORITY', '0') == '1'  # 0 (default): ignore request priority, all served in arrival order
 app = FastAPI()
 eng = None
 M = dict(requests=0, preemptions=0, prompt_tokens=0, cached_tokens=0, completion_tokens=0, prefill_s=0.0, decode_s=0.0,
@@ -444,6 +445,8 @@ sched = None
 
 
 def priority_of(body):
+    if not PRIORITY:
+        return 0
     p = body.get('priority', (body.get('extra_body') or {}).get('priority', 0))  # LiteLLM: extra_body.priority
     return int(p or 0)
 
