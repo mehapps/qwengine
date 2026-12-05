@@ -31,10 +31,10 @@ V, DEC = 2048, 3  # lm_head rows; batched decode steps
 def shared_only(m):
     """_k_moe without the routed experts (the interpreter needs minutes per MoE call)."""
     def moe(W, layer, x):
-        g, s = m._g, 'mlp.shared_expert.'
-        gu = g(x, W['k/shared_gu'])
-        sh = g((torch.nn.functional.silu(gu[:, :512]) * gu[:, 512:]).to(torch.bfloat16), W[s + 'down_proj.weight'])
-        return torch.sigmoid(g(x, W['mlp.shared_expert_gate.weight'])) * m._edited(W, s + 'down_proj.weight', sh)
+        g, s, C = m._g, 'mlp.shared_expert.', m.K.common
+        sh = g(C.silu_mul(g(x, W['k/shared_gu'])), W[s + 'down_proj.weight'])
+        e = W.get('edit/' + s + 'down_proj.weight')
+        return C.moe_out(torch.zeros_like(sh), None, sh, g(x, W['k/router'])[:, 256], None, e and (e['B'], e['s']))
     return moe
 
 

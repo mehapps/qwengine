@@ -495,11 +495,14 @@ class Model:
         self.V = {n[len(V):]: ck.raw(n).to(self.dev) for n in ck.loc if n.startswith(V)}
 
     def _kernel_weights(self, model_dir):
-        """The kernel path's views of the weights (bf16 norms, (codes, scale) pairs, gate|up of the shared expert in
-        one matrix: exact, the scales are per row), the PLE table as raw FP8 bytes and the per-step constants."""
+        """The kernel path's views of the weights (bf16 norms, (codes, scale) pairs), the PLE table as raw FP8 bytes
+        and the per-step constants. Projections that read the same input are stacked into one matrix (one launch;
+        exact: the scales are per row): shared expert gate|up, router|shared expert gate (BF16), DeltaNet
+        qkv|z|a|b, QSA q|k|v."""
         K, dev, bf = self.K, self.dev, torch.bfloat16
 
         def cat_rows(*ls):  # one Lin of the stacked rows (exact: the FP8 scales are per row)
+            assert len({x.q is None for x in ls}) == 1
             c = Lin.__new__(Lin)
             c.w, c.q, c.s = ((None, torch.cat([x.q for x in ls]), torch.cat([x.s for x in ls])) if ls[0].q is not None
                              else (torch.cat([x.w for x in ls]), None, None))
@@ -513,13 +516,15 @@ class Model:
         for W in self.L:
             W['k/attn'], W['k/mlp'] = mixw(W, 'attn_hyper_connection.'), mixw(W, 'mlp_hyper_connection.')
             W['k/shared_gu'] = cat_rows(*(W.pop(f'mlp.shared_expert.{n}_proj.weight') for n in ('gate', 'up')))
+            W['k/router'] = cat_rows(W.pop('mlp.gate.weight'), W.pop('mlp.shared_expert_gate.weight'))  # both BF16
             a = 'linear_attn.'
             if a + 'A_log' in W:
-                W['k/ab'] = cat_rows(W[a + 'in_proj_a.weight'], W[a + 'in_proj_b.weight'])
+                W['k/dn_in'] = cat_rows(*(W.pop(f'{a}in_proj_{n}.weight') for n in ('qkv', 'z', 'a', 'b')))
                 W['k/dn'] = {'conv': W[a + 'conv1d.weight'], 'A_log': W[a + 'A_log'], 'dt_bias': W[a + 'dt_bias'],
                              'norm': W[a + 'norm.weight']}
             else:
                 a = 'self_attn.'
+                W['k/qsa_in'] = cat_rows(*(W.pop(f'{a}{n}_proj.weight') for n in 'qkv'))
                 W['k/qsa'] = {'q_norm': W[a + 'q_norm.weight'], 'k_norm': W[a + 'k_norm.weight'],
                               'iq_norm': W[a + 'indexer.q_layernorm.weight'],
                               'ik_norm': W[a + 'indexer.k_layernorm.weight']}
@@ -620,16 +625,20 @@ class Model:
         bytes, cos / sin [rows, 64]. Each block's write-back into the residual is fused into the next mix (hc.mix
         prev). last: logits of each sequence's last row only (prefill), else of every row. -> logits [B or rows, VOCAB]
         fp32 (into out)."""
-        hc = self.K.hc
         st.irope_next.copy_(st.irope)  # commit_tail writes the new tail's rope here (write() reads the old one)
-        x, pend = x.repeat(1, HC), None
+        x0, pend = x, None
+        x = torch.empty(len(x0), HC * HID, device=x0.device)
+        x.view(-1, HC, HID).copy_(x0[:, None])  # the 4 residual streams start as the embedding (one launch)
+        taps = getattr(st, 'taps', None)
         for i, W in enumerate(self.L):
-            if i == 1:  # PLE adds to the whole residual: settle the pending write first
-                x, pend = hc.write(x, *pend), None
-                self._k_ple(W, st, x, pe)
-            a, inj, x = self._mix(W['k/attn'], x, pend)
-            if getattr(st, 'taps', None) is not None and i in TAPS:
-                st.taps[:, TAPS.index(i)].copy_(a[len(a) - len(st.taps):])
+            if i == 1:  # PLE adds to the whole residual: ple.gate settles the pending write first (in place)
+                self._k_ple(W, st, x, pe, pend)
+                pend = None
+            tap = taps is not None and i in TAPS
+            direct = tap and len(taps) == len(x)  # (decode, verify: the mix writes the drafter tap itself)
+            a, inj, x = self._mix(W['k/attn'], x, pend, taps[:, TAPS.index(i)] if direct else None)
+            if tap and not direct:
+                taps[:, TAPS.index(i)].copy_(a[len(a) - len(taps):])
             y = self._k_deltanet(W, st, i, a) if ref.is_linear(i) else self._k_qsa(W, st, i, a, cos, sin)
             a, inj, x = self._mix(W['k/mlp'], x, (y, inj))
             pend = (self._k_moe(W, i, a), inj)
@@ -649,41 +658,41 @@ class Model:
         e = W.get('edit/' + name)
         return y if e is None else self.K.common.edit(y, e['B'], e['s'])
 
-    def _mix(self, Wm, x, pend):
-        """hc.mix of residual x, first adding the pending block output pend = (y, inject) (into a new residual)."""
+    def _mix(self, Wm, x, pend, a=None):
+        """hc.mix of residual x, first adding the pending block output pend = (y, inject) (into a new residual);
+        a: where the block input goes (default a new tensor)."""
         if pend is None:
-            return (*self.K.hc.mix(x, Wm), x)
+            return (*self.K.hc.mix(x, Wm, a=a), x)
         xo = torch.empty_like(x)
-        return (*self.K.hc.mix(x, Wm, pend, xo), xo)
+        return (*self.K.hc.mix(x, Wm, pend, xo, a), xo)
 
-    def _k_ple(self, W, st, x, pe):
+    def _k_ple(self, W, st, x, pe, pend=None):
         """kernels/ple.py: x += PLE (projections of the 16 rows, gate, dilated conv over the slot's history)."""
         P, bf, Wp = self.K.ple, torch.bfloat16, W['k/ple']
         e = pe.view(F8).to(bf)  # e4m3 -> bf16 is exact; the table's scalar scale goes on the GEMM outputs
         kp = self._g(e, W['ple.key_proj.weight'], bf, self.ple_s[0])
         v = self._g(e, W['ple.value_proj.weight'], bf, self.ple_s[1])
-        gated, normed = P.gate(kp, v, x, Wp['norm_key'], Wp['norm_query'], Wp['norm_conv'])
+        verify = getattr(st, 'verify', False)  # Decoder.commit advances the history by the accepted rows (recorded)
+        gated, normed = P.gate(kp, v, x, Wp['norm_key'], Wp['norm_query'], Wp['norm_conv'],
+                               st.rec.pn[:len(x)] if verify else None, pend)
         P.conv(x, gated, normed, Wp['conv1d'], st.pconv, st.slots)
-        if getattr(st, 'verify', False):  # Decoder.commit advances the history by the accepted rows
-            st.rec.pn[:len(normed)].copy_(normed)
-        else:
+        if not verify:
             P.commit_hist(st.pconv, st.slots, normed.view(st.B, st.n, -1))
 
     def _k_deltanet(self, W, st, layer, x):
         """kernels/deltanet.py: conv + delta rule + gated norm over the slot pools (prefill: slot 0 of a 1-pool)."""
         a, g, bf, K = 'linear_attn.', self._g, torch.bfloat16, self.K
-        qkv, z = (g(x, W[f'{a}in_proj_{n}.weight'], bf) for n in ('qkv', 'z'))
-        ab = g(x, W['k/ab'], bf)  # a|b in one GEMM (both 32 rows): the deltanet kernels read the column views
+        verify = getattr(st, 'verify', False)  # a verify's projections are the record commit() replays
+        # qkv | z | a | b in one GEMM; the deltanet kernels read the column views
+        p = g(x, W['k/dn_in'], bf, out=st.rec.p[dn_index(layer), :len(x)] if verify else None)
+        qkv, z, ab = p[:, :8192], p[:, 8192:12288], p[:, 12288:]
         ga, gb = ab[:, :32], ab[:, 32:]
         S, cv = st.dn[:, dn_index(layer)], st.conv[:, dn_index(layer)]
         if st.decode:  # n = 1, or a speculative verify's n rows (state untouched; inputs recorded for commit)
             r = lambda t: t.view(st.B, st.n, -1)  # noqa: E731
-            o = K.deltanet.step(r(qkv), r(ga), r(gb), r(z), W['k/dn'], S, cv, st.slots, st.one if st.n == 1 else None,
-                                write_state=not st.verify).view(len(x), -1)
-            if st.verify:
-                st.rec.qkv[dn_index(layer), :len(x)].copy_(qkv)
-                st.rec.ab[dn_index(layer), :len(x)].copy_(ab)
-            else:
+            o = K.deltanet.step(r(qkv), r(ga), r(gb), r(z), W['k/dn'], S, cv, st.slots,
+                                write_state=not verify).view(len(x), -1)
+            if not verify:
                 K.common.commit_hist(cv, st.slots, r(qkv))
         else:
             o = K.deltanet.prefill(qkv, ga, gb, z, W['k/dn'], S, cv, 0)
@@ -693,30 +702,36 @@ class Model:
         """kernels/qsa.py: write K/V + finished indexer groups, select, attention; the tail advances into irope_next.
         Decode scans st.ng groups (a static bucket >= every row's finished groups; <= 512: no selection needed)."""
         a, g, bf, K, li = 'self_attn.', self._g, torch.bfloat16, self.K.qsa, layer // 4
-        qg, kr, v, iqk = (g(x, W[f'{a}{n}.weight'], bf) for n in ('q_proj', 'k_proj', 'v_proj',
-                                                                    'indexer.index_qk_proj'))
+        p = g(x, W['k/qsa_in'], bf)  # q | k | v in one GEMM (FP8); the indexer's projection is BF16: its own
+        qg, kr, v = p[:, :8192], p[:, 8192:8704], p[:, 8704:]
+        verify = getattr(st, 'verify', False)  # Decoder.commit advances the tail by the accepted rows (recorded)
+        iqk = g(x, W[a + 'indexer.index_qk_proj.weight'], bf, out=st.rec.iqk[li, :len(x)] if verify else None)
         Wk, pool, it, B, n = W['k/qsa'], self.pool.t, st.itail[:, li], st.B, st.n
-        K.write(kr, v, iqk[:, 512:], cos, sin, Wk, pool, li, st.tbl, st.P0, it, st.irope, st.slots)
+        fused = st.decode and n == 1 and not verify  # write() also commits the tail
+        K.write(kr, v, iqk[:, 512:], cos, sin, Wk, pool, li, st.tbl, st.P0, it, st.irope, st.slots,
+                st.irope_next if fused else None)
         ng = st.ng if st.decode else (st.last + 1) // GROUP
         sel = K.select(iqk[:, :512], cos, sin, Wk, pool, li, st.tbl, st.P0, n, ng=ng) if ng > K.TOPK else None
         o = K.attention(qg, cos, sin, Wk, pool, li, st.tbl, st.P0, n, sel=sel,
                         dense=not st.decode and st.last <= K.DENSE_MAX)
-        if getattr(st, 'verify', False):  # Decoder.commit advances the tail by the accepted rows
-            st.rec.ik[li, :len(x)].copy_(iqk[:, 512:])
-        else:
+        if not verify and not fused:
             K.commit_tail(it, st.irope_next, st.slots, iqk.view(B, n, -1)[:, :, 512:], cos.view(B, n, -1),
                           sin.view(B, n, -1), st.P0)
         return self._edited(W, a + 'o_proj.weight', g(o, W[a + 'o_proj.weight']))
 
     def _k_moe(self, W, layer, x):
-        """moe on the kernel path: router, kernels/moe.py routed experts, the gated shared expert (fp8.gemm)."""
-        g, s = self._g, 'mlp.shared_expert.'
-        idx, wts = self.K.moe.route(g(x, W['mlp.gate.weight']))
-        out = self._edited(W, 'mlp.experts.down_proj', self.K.moe.moe(x, idx, wts, self.E[layer].k))
-        gu = g(x, W['k/shared_gu'])
-        sh = g((F.silu(gu[:, :512]) * gu[:, 512:]).to(torch.bfloat16), W[s + 'down_proj.weight'])
-        gate = torch.sigmoid(g(x, W['mlp.shared_expert_gate.weight']))
-        return out + gate * self._edited(W, s + 'down_proj.weight', sh)
+        """moe on the kernel path: router | shared expert gate in one GEMM, kernels/moe.py routed experts, the shared
+        expert (fp8.gemm), then edits, weights, gate and sum in one launch (common.moe_out)."""
+        K, g, s = self.K, self._g, 'mlp.shared_expert.'
+        lg = g(x, W['k/router'])
+        idx, wts = K.moe.route(lg[:, :256])
+        if len(x) * 8 <= K.moe.DECODE:  # decode / verify: the per-pair outputs, combined by moe_out
+            y = K.moe.pairs(x, idx, self.E[layer].k)
+        else:
+            y, wts = K.moe.moe(x, idx, wts, self.E[layer].k), None
+        sh = g(K.common.silu_mul(g(x, W['k/shared_gu'])), W[s + 'down_proj.weight'])
+        ed = [W.get('edit/' + n) for n in ('mlp.experts.down_proj', s + 'down_proj.weight')]
+        return K.common.moe_out(y, wts, sh, lg[:, 256], *(e and (e['B'], e['s']) for e in ed))
 
     @staticmethod
     def _tail_rope(s, cos, sin, T):
@@ -845,8 +860,10 @@ class Decoder:
     runs on the host too (not ple.ngram in the graph): one path for graph-sampled and host-sampled tokens (grammar /
     logprobs rows sample on the host from the logits). The pinned-memory GPU gather (§3.3) moves hash + gather into the
     graph and removes the sync from the step's critical path.
-    Capture: capture_error_mode='thread_local' (inkgine 2026-11-23); a failed capture runs that key eager (never a
-    failed request). The capture warm-up runs the real step, so the rows' state is saved and restored around it."""
+    Graph keys also carry whether any row uses penalties / logit_bias (else the counts and process pass are skipped)
+    and min-p (else no full-vocab max). Capture: capture_error_mode='thread_local' (inkgine 2026-11-23); a failed
+    capture runs that key eager (never a failed request). The capture warm-up runs the real step, so the rows' state
+    is saved and restored around it."""
     FIELDS = dict(emb=((HID,), torch.bfloat16), pe=((HID,), torch.uint8), cos=((64,), torch.float32),
                   sin=((64,), torch.float32), P0=((), torch.int32), slots=((), torch.int32), top_k=((), torch.int32),
                   slots64=((), torch.int64), tok=((), torch.int64), seed=((), torch.int64), step=((), torch.int64),
@@ -869,12 +886,12 @@ class Decoder:
         self.lg, self.tok = torch.empty(R, V, device=dev), torch.zeros(R, dtype=torch.long, device=dev)
         self.tok_h = torch.zeros(R, dtype=torch.long, pin_memory=cuda)
         self.taps = torch.zeros(R, len(TAPS), HID, dtype=torch.bfloat16, device=dev)  # each step's drafter taps
-        bf = torch.bfloat16  # a verify's recorded inputs, replayed by commit() for the accepted rows
-        self.rec = SimpleNamespace(qkv=torch.zeros(30, VMAX, 8192, dtype=bf, device=dev),
-                                   ab=torch.zeros(30, VMAX, 64, dtype=bf, device=dev),
+        bf = torch.bfloat16  # a verify's recorded inputs (written there directly), replayed by commit() for the
+        # accepted rows: the DeltaNet projections (qkv | z | a | b), PLE conv inputs, indexer projections
+        self.rec = SimpleNamespace(p=torch.zeros(30, VMAX, 12352, dtype=bf, device=dev),
                                    pn=torch.zeros(VMAX, HC * HID, dtype=bf, device=dev),
-                                   ik=torch.zeros(QSA, VMAX, 128, dtype=bf, device=dev))
-        self.z = torch.zeros(VMAX, 4096, dtype=bf, device=dev)  # commit's replay discards the output gate's input
+                                   iqk=torch.zeros(QSA, VMAX, 640, dtype=bf, device=dev))
+        self.has_bias = set()  # slots with a logit_bias
         self.cnt = torch.zeros(1, dtype=torch.int32, device=dev)  # commit's accepted rows (a graph input)
         off, spans = 0, {}
         for n, (sh, dt) in self.FIELDS.items():
@@ -894,8 +911,10 @@ class Decoder:
         s.load(seq)
         self.counts[k].zero_()
         self.bias[k].zero_()
+        self.has_bias.discard(k)
         if bias is not None:
             self.bias[k].index_add_(0, bias[0].to(self.m.dev), bias[1].to(self.m.dev))
+            self.has_bias.add(k)
         return s
 
     def step(self, rows):
@@ -904,7 +923,7 @@ class Decoder:
         sampler's bias / penalties applied in place, so pass neutral ones for rows sampled on the host), sampled
         tokens: B host ints). Advances the slots' pos / rpos / ple."""
         m, H, B = self.m, self.h, len(rows)
-        need, sort, rpos = 0, False, []
+        need, sort, pen, minp, rpos = 0, False, False, False, []
         for i, (k, t, sp) in enumerate(rows):
             s = self.seqs[k]
             r16, s.ple = ngram_rows([t], s.ple, *m.ple_hash)
@@ -916,10 +935,13 @@ class Decoder:
                          ('min_p', min_p), ('rep', rep), ('freq', freq), ('pres', pres)):
                 H[n][i] = v
             sort |= temp > 0 and (0 < top_k < self.V or top_p < 1)
+            # penalties / bias: a request without them never reads its counts, so a batch with none skips them
+            pen |= rep != 1 or freq != 0 or pres != 0 or k in self.has_bias
+            minp |= temp > 0 and min_p > 0
             need = max(need, s.pos + 1)
             rpos.append(s.rpos)
         H['cos'][:B], H['sin'][:B] = ref.mrope_cos_sin(torch.tensor(rpos).expand(3, B))
-        self._launch((B, self._ng(need), sort), B)
+        self._launch((B, self._ng(need), sort, pen, minp), B)
         for k, _, _ in rows:
             self.seqs[k].pos += 1
             self.seqs[k].rpos += 1
@@ -945,7 +967,7 @@ class Decoder:
         H['step'][:n] = torch.arange(s.pos + 1, s.pos + n + 1)
         H['cos'][:n], H['sin'][:n] = ref.mrope_cos_sin(torch.arange(s.rpos, s.rpos + n).expand(3, n))
         sort = temp > 0 and (0 < top_k < self.V or top_p < 1)
-        self._launch(('v', n, self._ng(s.pos + n), sort), n)
+        self._launch(('v', n, self._ng(s.pos + n), sort, temp > 0 and min_p > 0), n)
         return self.lg[:n], self.tok_h[:n].tolist(), self.taps[:n]
 
     def commit(self, k, toks, a):
@@ -969,14 +991,14 @@ class Decoder:
         r = lambda t: t[:n].view(1, n, -1)  # noqa: E731
         for i, W in enumerate(M.L):
             if ref.is_linear(i):
-                j = dn_index(i)
-                ab = self.rec.ab[j, :n]
-                K.deltanet.step(r(self.rec.qkv[j]), ab[:, :32].view(1, n, 32), ab[:, 32:].view(1, n, 32), r(self.z),
-                                W['k/dn'], st.dn[:, j], st.conv[:, j], sl, cnt)
-                K.common.commit_hist(st.conv[:, j], sl, r(self.rec.qkv[j]), cnt)
+                p = self.rec.p[dn_index(i), :n]  # (z: the replay's outputs are discarded)
+                qkv, z, ga, gb = (p[:, a:b].view(1, n, -1) for a, b in ((0, 8192), (8192, 12288), (12288, 12320),
+                                                                        (12320, 12352)))
+                K.deltanet.step(qkv, ga, gb, z, W['k/dn'], st.dn[:, dn_index(i)], st.conv[:, dn_index(i)], sl, cnt)
+                K.common.commit_hist(st.conv[:, dn_index(i)], sl, qkv, cnt)
             else:
-                K.qsa.commit_tail(st.itail[:, i // 4], st.irope, sl, r(self.rec.ik[i // 4]), r(d['cos']),
-                                  r(d['sin']), d['P0'][:1], cnt)
+                K.qsa.commit_tail(st.itail[:, i // 4], st.irope, sl, self.rec.iqk[i // 4, :n, 512:].view(1, n, -1),
+                                  r(d['cos']), r(d['sin']), d['P0'][:1], cnt)
         if len(M.L) > 1:
             K.ple.commit_hist(st.pconv, sl, r(self.rec.pn), cnt)
 
@@ -1005,11 +1027,11 @@ class Decoder:
         if key[0] == 'c':
             self._commit_body(key[1])
         elif key[0] == 'v':
-            self._body(1, key[2], key[3], n=key[1], verify=True)
+            self._body(1, key[2], key[3], False, key[4], n=key[1], verify=True)
         else:
             self._body(*key)
 
-    def _body(self, B, ng, sort, n=1, verify=False):
+    def _body(self, B, ng, sort, pen, minp, n=1, verify=False):
         rows = B * n
         K, st = self.m.K, self.state
         d = {f: v[:B if f in self.SEQ_FIELDS else rows] for f, v in self.d.items()}
@@ -1018,13 +1040,13 @@ class Decoder:
                             irope_next=st.irope_next, slots=d['slots'], P0=d['P0'], tbl=self.tbl.index_select(0, sl),
                             B=B, n=n, decode=True, ng=ng, one=self.one[:B], verify=verify, rec=self.rec,
                             taps=self.taps[:rows])
-        lg = self.m._k_core(v, d['emb'].float(), d['pe'], d['cos'], d['sin'], last=False, out=self.lg[:rows])
-        if not verify:  # (a verify runs only for requests without bias / penalties)
+        lg = self.m._k_core(v, d['emb'], d['pe'], d['cos'], d['sin'], last=False, out=self.lg[:rows])
+        if pen:  # (a verify runs only for requests without bias / penalties)
             self.counts.view(-1).scatter_add_(0, sl * self.V + d['tok'], self.one[:B])  # the fed token is an output
             K.sample.process(lg, self.bias.index_select(0, sl), self.counts.index_select(0, sl), self.seen[:B],
                              d['rep'], d['freq'], d['pres'])
-        self.tok[:rows] = K.sample.sample(lg, d['temp'], d['top_p'], d['top_k'], d['min_p'], d['seed'], d['step'],
-                                          sort)
+        K.sample.sample(lg, d['temp'], d['top_p'], d['top_k'], d['min_p'], d['seed'], d['step'], sort, minp,
+                        out=self.tok[:rows])
 
     def _capture(self, key):
         """CUDA graph of the key's body, or None (that key runs eager). The step's inputs are already on the device."""

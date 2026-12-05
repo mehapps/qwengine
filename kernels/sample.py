@@ -15,8 +15,9 @@ sample: temperature <= 0 is greedy (argmax). Otherwise y = x / temperature, then
 API (B rows, V = vocab; per-row parameters are device tensors [B])
     process(x, bias=None, counts=None, seen=None, rep=None, freq=None, pres=None, bits=None)
         x [B, V] fp32 in place; counts [B, V] int32, seen [B, V] uint8 (prompt tokens), bits [B, ceil(V/32)] int32
-    tok = sample(x, temp, top_p, top_k, min_p, seed, step, sort=True)
-        -> int64 [B]. sort=False skips the sort when no row uses top-k / top-p (the caller knows from the requests).
+    tok = sample(x, temp, top_p, top_k, min_p, seed, step, sort=True, minp=True, out=None)
+        -> int64 [B] (into out). sort=False skips the sort when no row uses top-k / top-p, minp=False the
+        full-vocab max when no row uses min-p (the caller knows from the requests): with neither, 2 launches.
     count(counts, tok)    counts[r, tok[r]] += 1
 """
 import torch
@@ -69,7 +70,8 @@ def _fmix(h):  # murmur3 finalizer (uint32)
 
 
 @triton.jit
-def _pick_kernel(x_ptr, temp_ptr, thr_ptr, seed_ptr, step_ptr, val_ptr, idx_ptr, V, NB, BV: tl.constexpr):
+def _pick_kernel(x_ptr, temp_ptr, thr_ptr, seed_ptr, step_ptr, val_ptr, idx_ptr, V, NB, HAS_THR: tl.constexpr,
+                 BV: tl.constexpr):
     """Per (row, vocab block): max of y + Gumbel over the kept tokens (or of x for greedy rows), and its index."""
     r, blk = tl.program_id(1), tl.program_id(0)
     v = blk * BV + tl.arange(0, BV)
@@ -82,7 +84,9 @@ def _pick_kernel(x_ptr, temp_ptr, thr_ptr, seed_ptr, step_ptr, val_ptr, idx_ptr,
     # noise was +inf: ~1.5% of sampled steps (no top-k/top-p cut) emitted a random vocab token.
     u = ((h >> 9).to(tl.float32) + 0.5) * 1.1920928955078125e-07  # (0, 1)
     y = x / tl.where(temp > 0, temp, 1.0)
-    noisy = tl.where(y >= tl.load(thr_ptr + r), y - tl.log(-tl.log(u)), -float('inf'))
+    noisy = y - tl.log(-tl.log(u))
+    if HAS_THR:
+        noisy = tl.where(y >= tl.load(thr_ptr + r), noisy, -float('inf'))
     s = tl.where(temp > 0, noisy, x)
     s = tl.where(vm, s, -float('inf'))
     m = tl.max(s, 0)
@@ -91,7 +95,33 @@ def _pick_kernel(x_ptr, temp_ptr, thr_ptr, seed_ptr, step_ptr, val_ptr, idx_ptr,
     tl.store(idx_ptr + r * NB + blk, i)
 
 
-def sample(x, temp, top_p, top_k, min_p, seed, step, sort=True):
+@triton.jit
+def _final_kernel(val_ptr, idx_ptr, tok_ptr, NB, BNB: tl.constexpr):
+    """Per row: the block winner with the largest value, the first block on ties (= the lowest index)."""
+    r = tl.program_id(0)
+    b = tl.arange(0, BNB)
+    v = tl.load(val_ptr + r * NB + b, mask=b < NB, other=-float('inf'))
+    first = tl.min(tl.where(v == tl.max(v, 0), b, BNB), 0)
+    tl.store(tok_ptr + r, tl.load(idx_ptr + r * NB + first).to(tl.int64))
+
+
+def sample(x, temp, top_p, top_k, min_p, seed, step, sort=True, minp=True, out=None):
+    B, V = x.shape
+    NB = triton.cdiv(V, BV)
+    val = torch.empty(B, NB, device=x.device)
+    idx = torch.empty(B, NB, dtype=torch.int32, device=x.device)
+    tok = torch.empty(B, dtype=torch.int64, device=x.device) if out is None else out
+    thr = None
+    if sort or minp:
+        thr = _thresholds(x, temp, top_p, top_k, min_p, sort)
+    _pick_kernel[(NB, B)](x, temp.float().contiguous(), thr if thr is not None else x, seed, step, val, idx, V, NB,
+                          HAS_THR=thr is not None, BV=BV, num_warps=4)
+    _final_kernel[(B,)](val, idx, tok, NB, BNB=triton.next_power_of_2(NB), num_warps=1)
+    return tok
+
+
+def _thresholds(x, temp, top_p, top_k, min_p, sort):
+    """Per row: the smallest kept y = x / temperature (top-k, top-p, min-p)."""
     B, V = x.shape
     t = torch.where(temp > 0, temp, 1.0)[:, None]
     neg = torch.full((B,), -float('inf'), device=x.device)
@@ -107,12 +137,7 @@ def sample(x, temp, top_p, top_k, min_p, seed, step, sort=True):
         thr = torch.maximum(thr_k, y.gather(1, (keep - 1)[:, None])[:, 0])
     ymax = (x / t).amax(-1)
     thr = torch.maximum(thr, torch.where(min_p > 0, ymax + torch.log(min_p.clamp_min(1e-30)), neg))
-    NB = triton.cdiv(V, BV)
-    val = torch.empty(B, NB, device=x.device)
-    idx = torch.empty(B, NB, dtype=torch.int32, device=x.device)
-    _pick_kernel[(NB, B)](x, temp.float().contiguous(), thr.float().contiguous(), seed, step, val, idx, V, NB, BV=BV,
-                          num_warps=4)
-    return idx.gather(1, val.argmax(-1, keepdim=True))[:, 0].long()
+    return thr.float().contiguous()
 
 
 def count(counts, tok):
@@ -126,4 +151,6 @@ def compile_cases():
            dict(HAS_BIAS=True, HAS_PEN=True, HAS_MASK=True, BV=PBV), 4)
     yield ('sample.pick', _pick_kernel,
            dict(x_ptr='*fp32', temp_ptr='*fp32', thr_ptr='*fp32', seed_ptr='*i64', step_ptr='*i64', val_ptr='*fp32',
-                idx_ptr='*i32', V='i32', NB='i32'), dict(BV=BV), 4)
+                idx_ptr='*i32', V='i32', NB='i32'), dict(HAS_THR=True, BV=BV), 4)
+    yield ('sample.final', _final_kernel, dict(val_ptr='*fp32', idx_ptr='*i32', tok_ptr='*i64', NB='i32'),
+           dict(BNB=64), 1)

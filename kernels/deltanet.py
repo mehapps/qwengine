@@ -8,14 +8,15 @@ scan over chunks for the states, and a parallel pass for the outputs. Same kerne
 recompute_w_u, fwd_h, fwd_o); the triangular inverse is plain forward substitution over the 64 rows, and the conv /
 gates / output norm are fused in.
 
-Decode (B sequences x n tokens) is one kernel: per (sequence, head) the state stays in registers for the n tokens.
+Decode (B sequences x n tokens) is one kernel: per (sequence, head, slice of NV of the 128 v columns) the state slice
+stays in registers for the n tokens; the head's last slice to finish applies the output norm (an atomic count).
 It also serves speculative verify and commit (ARCHITECTURE §5) with no extra kernel: verify = step(write_state=False)
 over the n draft tokens, keeping the layer's raw inputs (qkv, a, b: ~16.5 KB per token, the "record"); commit =
 step(those inputs, counts=accepted) from the untouched pre-verify state. write_state is a runtime flag, so decode,
 verify and commit run the same compiled code and a committed state is bit-identical to plain decode's.
 
 Raw inputs are the projection outputs: qkv [*, 8192] bf16 (q 2048 | k 2048 | v 4096, before the conv), a, b [*, 32]
-(in_proj_a / in_proj_b; rows may be strided, e.g. column views of one fused a|b GEMM output), z [*, 4096]. State
+(in_proj_a / in_proj_b), z [*, 4096]; rows may be strided (column views of one fused qkv|z|a|b GEMM output). State
 pools are slot-indexed views: state [S, 32, 128, 128] fp32 and conv
 [S, 3, 8192] bf16 (the raw qkv of the last 3 tokens); inner dims contiguous, any slot stride.
 
@@ -23,7 +24,7 @@ API
     W = {'conv': [8192, 1, 4] or [8192, 4], 'A_log': [32], 'dt_bias': [32], 'norm': [128]}   (bf16 or fp32)
     o = prefill(qkv, a, b, z, W, state, conv, slot)    one sequence, qkv [T, 8192] ... -> o [T, 4096] bf16 (the
                                                        out_proj input); state[slot] and conv[slot] advanced by T
-    o = step(qkv, a, b, z, W, state, conv, slots, counts=None, write_state=True)
+    o = step(qkv, a, b, z, W, state, conv, slots, counts=None, write_state=True, nv=NV)
                                                        qkv [B, n, 8192], a/b [B, n, 32], z [B, n, 4096], slots [B]
                                                        int32, counts [B] int32 (tokens per sequence, default n)
                                                        -> o [B, n, 4096] bf16; writes state[slots] if write_state.
@@ -56,7 +57,7 @@ def _gates(a_ptr, b_ptr, sab, alog_ptr, dtb_ptr, row, h, mask):
 
 
 @triton.jit
-def _conv_kernel(qkv_ptr, cw_ptr, conv_ptr, cs, slot, y_ptr, T, BTC: tl.constexpr):
+def _conv_kernel(qkv_ptr, sq, cw_ptr, conv_ptr, cs, slot, y_ptr, T, BTC: tl.constexpr):
     """y [T, 8192] fp32 = silu(causal conv(qkv)) with the 3-row history; q, k heads l2-normed (q also scaled)."""
     t = tl.program_id(0) * BTC + tl.arange(0, BTC)
     hb = tl.program_id(1)  # 128-channel head block: 0..15 q, 16..31 k, 32..63 v
@@ -67,7 +68,7 @@ def _conv_kernel(qkv_ptr, cw_ptr, conv_ptr, cs, slot, y_ptr, T, BTC: tl.constexp
     for j in tl.static_range(4):
         src = t - 3 + j
         x = tl.where((src >= 0)[:, None],
-                     tl.load(qkv_ptr + src[:, None] * 8192 + c[None, :], mask=(tm & (src >= 0))[:, None], other=0.),
+                     tl.load(qkv_ptr + src[:, None] * sq + c[None, :], mask=(tm & (src >= 0))[:, None], other=0.),
                      tl.load(hist + (3 + src[:, None]) * 8192 + c[None, :], mask=(tm & (src < 0))[:, None], other=0.))
         acc += x.to(tl.float32) * tl.load(cw_ptr + c * 4 + j).to(tl.float32)[None, :]
     y = silu(acc)
@@ -146,15 +147,15 @@ def _half(qd, decay, hs_ptr, vn_ptr, ch, h, tk, km, v0: tl.constexpr):
 
 
 @triton.jit
-def _gate_store(o, z_ptr, nw_ptr, o_ptr, t, tm, h, v0: tl.constexpr):
+def _gate_store(o, z_ptr, sz, nw_ptr, o_ptr, t, tm, h, v0: tl.constexpr):
     c = h * 128 + v0 + tl.arange(0, 64)
-    z = tl.load(z_ptr + t[:, None] * 4096 + c[None, :], mask=tm[:, None], other=0.).to(tl.float32)
+    z = tl.load(z_ptr + t[:, None] * sz + c[None, :], mask=tm[:, None], other=0.).to(tl.float32)
     nw = tl.load(nw_ptr + v0 + tl.arange(0, 64)).to(tl.float32)
     tl.store(o_ptr + t[:, None] * 4096 + c[None, :], to_bf16(o * nw[None, :] * sigmoid(z)), mask=tm[:, None])
 
 
 @triton.jit
-def _out_kernel(y_ptr, gc_ptr, hs_ptr, vn_ptr, z_ptr, nw_ptr, o_ptr, T, BT: tl.constexpr, BQ: tl.constexpr):
+def _out_kernel(y_ptr, gc_ptr, hs_ptr, vn_ptr, z_ptr, sz, nw_ptr, o_ptr, T, BT: tl.constexpr, BQ: tl.constexpr):
     """Per (BQ query rows of a chunk, v-head): outputs, RMSNorm * w * sigmoid(z)."""
     ch, sub, h = tl.program_id(0) // (BT // BQ), tl.program_id(0) % (BT // BQ), tl.program_id(1)
     tq = ch * BT + sub * BQ + tl.arange(0, BQ)
@@ -172,17 +173,22 @@ def _out_kernel(y_ptr, gc_ptr, hs_ptr, vn_ptr, z_ptr, nw_ptr, o_ptr, T, BT: tl.c
     o1 = _half(qd, decay, hs_ptr, vn_ptr, ch, h, tk, km, 0)
     o2 = _half(qd, decay, hs_ptr, vn_ptr, ch, h, tk, km, 64)
     rs = tl.rsqrt((tl.sum(o1 * o1, 1) + tl.sum(o2 * o2, 1)) / 128 + 1e-6)
-    _gate_store(o1 * rs[:, None], z_ptr, nw_ptr, o_ptr, tq, qm, h, 0)
-    _gate_store(o2 * rs[:, None], z_ptr, nw_ptr, o_ptr, tq, qm, h, 64)
+    _gate_store(o1 * rs[:, None], z_ptr, sz, nw_ptr, o_ptr, tq, qm, h, 0)
+    _gate_store(o2 * rs[:, None], z_ptr, sz, nw_ptr, o_ptr, tq, qm, h, 64)
+
+
+def _rs(x):
+    """Row stride of x [rows, C] or [B, n, C] (row b * n + t at its multiple; a size-1 dim's own stride is
+    arbitrary, so it comes from dim 0)."""
+    st = x.stride(0) // (x.shape[1] if x.dim() == 3 else 1)
+    assert x.stride(-1) == 1 and (x.dim() == 2 or x.shape[1] == 1 or x.stride(1) == st)
+    return st
 
 
 def _sab(a, b):
-    """The shared row stride of a and b: rows of 32 at row * stride ([B, n, 32]: row b * n + t; a size-1 dim's own
-    stride is arbitrary, so it comes from dim 0)."""
-    st = [x.stride(0) // (x.shape[1] if x.dim() == 3 else 1) for x in (a, b)]
-    assert a.stride(-1) == b.stride(-1) == 1 and st[0] == st[1] and a.shape[-1] == b.shape[-1] == 32
-    assert a.dim() == 2 or a.shape[1] == 1 or a.stride(1) == st[0]
-    return st[0]
+    """The shared row stride of a and b (rows of 32)."""
+    assert _rs(a) == _rs(b) and a.shape[-1] == b.shape[-1] == 32
+    return _rs(a)
 
 
 def prefill(qkv, a, b, z, W, state, conv, slot):
@@ -192,7 +198,7 @@ def prefill(qkv, a, b, z, W, state, conv, slot):
     cw = W['conv'].reshape(CONV, 4).contiguous()
     assert conv.stride(1) == CONV and state.stride(1) == 128 * 128
     y = torch.empty(T, CONV, device=dev)
-    _conv_kernel[(triton.cdiv(T, 16), 64)](qkv, cw, conv, conv.stride(0), slot, y, T, BTC=16, num_warps=4)
+    _conv_kernel[(triton.cdiv(T, 16), 64)](qkv, _rs(qkv), cw, conv, conv.stride(0), slot, y, T, BTC=16, num_warps=4)
     w = torch.empty(T, H, DK, device=dev)
     u = torch.empty(T, H, DV, device=dev)
     gc = torch.empty(T, H, device=dev)
@@ -203,7 +209,7 @@ def prefill(qkv, a, b, z, W, state, conv, slot):
     _scan_kernel[(H, DV // BV)](y, w, u, gc, state, state.stride(0), slot, hs, vn, T, nch, BT=BT, BV=BV, num_warps=4,
                                 num_stages=1)
     o = torch.empty(T, H * DV, dtype=torch.bfloat16, device=dev)
-    _out_kernel[(nch * (BT // BQ), H)](y, gc, hs, vn, z, W['norm'], o, T, BT=BT, BQ=BQ, num_warps=8)
+    _out_kernel[(nch * (BT // BQ), H)](y, gc, hs, vn, z, _rs(z), W['norm'], o, T, BT=BT, BQ=BQ, num_warps=8)
     slots = torch.full((1,), slot, dtype=torch.int32, device=dev)  # (torch.tensor(..., device) would sync the host)
     commit_hist(conv, slots, qkv[None])
     return o
@@ -213,80 +219,115 @@ def prefill(qkv, a, b, z, W, state, conv, slot):
 
 
 @triton.jit
-def _conv1(qkv_ptr, hist, cw_ptr, bi, n, t, c):
+def _conv1(qkv_ptr, sq, hist, cw_ptr, bi, n, t, c):
     """silu(causal conv) at token t of sequence bi for channels c (rows before the step come from the history)."""
     j = tl.arange(0, 4)
     src = t - 3 + j
-    row = tl.where(src >= 0, qkv_ptr + (bi * n + src) * 8192, hist + (3 + src) * 8192)
+    row = tl.where(src >= 0, qkv_ptr + (bi * n + src) * sq, hist + (3 + src) * 8192)
     x = tl.load(row[:, None] + c[None, :]).to(tl.float32) * tl.load(cw_ptr + c[None, :] * 4 + j[:, None]).to(tl.float32)
     return silu(tl.sum(x, 0))
 
 
 @triton.jit
 def _update(S, q, k, v, e, beta):
-    """One token of the gated delta rule on a [128 (k), 64 (v)] half of the state -> (state, q @ state)."""
+    """One token of the gated delta rule on a [128 (k), BV (v)] slice of the state -> (state, q @ state)."""
     delta = (v - tl.sum(k[:, None] * S, 0) * e) * beta
     S = S * e + k[:, None] * delta[None, :]
     return S, tl.sum(q[:, None] * S, 0)
 
 
 @triton.jit
-def _step_kernel(qkv_ptr, a_ptr, b_ptr, sab, z_ptr, cw_ptr, alog_ptr, dtb_ptr, nw_ptr, st_ptr, ss, conv_ptr, cs,
-                 slots_ptr, cnt_ptr, o_ptr, n, write_state):
-    """Per (sequence, v-head); the state is held as two [128, 64] halves (one [128, 128] tile spills)."""
-    bi, h = tl.program_id(0), tl.program_id(1)
+def _gated(o, rs, z_ptr, nw_ptr, o_ptr, r, sz, h, dv):
+    gate = tl.load(nw_ptr + dv).to(tl.float32) * sigmoid(tl.load(z_ptr + r * sz + h * 128 + dv).to(tl.float32))
+    tl.store(o_ptr + r * 4096 + h * 128 + dv, to_bf16(o * rs * gate))
+
+
+@triton.jit
+def _step_kernel(qkv_ptr, sq, a_ptr, b_ptr, sab, z_ptr, sz, cw_ptr, alog_ptr, dtb_ptr, nw_ptr, st_ptr, ss, conv_ptr,
+                 cs, slots_ptr, cnt_ptr, o_ptr, po_ptr, lock_ptr, n, write_state, NV: tl.constexpr):
+    """Per (sequence, v-head, v slice of 128 / NV columns): the state slice stays in registers for the tokens. NV > 1:
+    each slice stores its unnormalized outputs and sums of squares (po); the head's last slice to finish (an atomic
+    count per (sequence, head), reset by it) applies RMSNorm * w * sigmoid(z) to the whole head in fixed order."""
+    bi, h, vb = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     slot = tl.load(slots_ptr + bi).to(tl.int64)
     d = tl.arange(0, 128)
-    d2 = tl.arange(0, 64)
-    sp = st_ptr + slot * ss + h * (128 * 128) + d[:, None] * 128 + d2[None, :]
-    S1 = tl.load(sp)
-    S2 = tl.load(sp + 64)
+    dv = vb * (128 // NV) + tl.arange(0, 128 // NV)
+    sp = st_ptr + slot * ss + h * (128 * 128) + d[:, None] * 128 + dv[None, :]
+    S = tl.load(sp)
     hist = conv_ptr + slot * cs
-    for t in range(0, tl.load(cnt_ptr + bi)):
-        q = _conv1(qkv_ptr, hist, cw_ptr, bi, n, t, (h // 2) * 128 + d)
-        k = _conv1(qkv_ptr, hist, cw_ptr, bi, n, t, 2048 + (h // 2) * 128 + d)
+    # the token count always comes from memory: decode (n = 1), verify and commit run one binary (a constant trip
+    # count compiles differently: plain decode would stop matching verify bit for bit)
+    cnt = tl.load(cnt_ptr + bi)
+    for t in range(0, cnt):
+        q = _conv1(qkv_ptr, sq, hist, cw_ptr, bi, n, t, (h // 2) * 128 + d)
+        k = _conv1(qkv_ptr, sq, hist, cw_ptr, bi, n, t, 2048 + (h // 2) * 128 + d)
         q = q * tl.rsqrt(tl.sum(q * q, 0) + 1e-6) * 0.08838834764831845
         k = k * tl.rsqrt(tl.sum(k * k, 0) + 1e-6)
         r = bi * n + t
         g, beta = _gates(a_ptr, b_ptr, sab, alog_ptr, dtb_ptr, r, h, True)
-        e = tl.exp(g)
-        S1, o1 = _update(S1, q, k, _conv1(qkv_ptr, hist, cw_ptr, bi, n, t, 4096 + h * 128 + d2), e, beta)
-        S2, o2 = _update(S2, q, k, _conv1(qkv_ptr, hist, cw_ptr, bi, n, t, 4096 + h * 128 + 64 + d2), e, beta)
-        rs = tl.rsqrt((tl.sum(o1 * o1, 0) + tl.sum(o2 * o2, 0)) / 128 + 1e-6)
-        for half in tl.static_range(2):
-            c = h * 128 + half * 64 + d2
-            gate = tl.load(nw_ptr + half * 64 + d2).to(tl.float32)
-            gate *= sigmoid(tl.load(z_ptr + r * 4096 + c).to(tl.float32))
-            tl.store(o_ptr + r * 4096 + c, to_bf16(tl.where(half == 0, o1, o2) * rs * gate))
+        S, o = _update(S, q, k, _conv1(qkv_ptr, sq, hist, cw_ptr, bi, n, t, 4096 + h * 128 + dv), tl.exp(g), beta)
+        if NV == 1:
+            _gated(o, tl.rsqrt(tl.sum(o * o, 0) / 128 + 1e-6), z_ptr, nw_ptr, o_ptr, r, sz, h, dv)
+        else:
+            row = po_ptr + (r * 32 + h).to(tl.int64) * (128 + NV)
+            tl.store(row + dv, o)
+            tl.store(row + 128 + vb, tl.sum(o * o, 0))
     if write_state != 0:
-        tl.store(sp, S1)
-        tl.store(sp + 64, S2)
+        tl.store(sp, S)
+    if NV > 1:
+        tl.debug_barrier()  # every thread's partial stores precede the release below
+        if tl.atomic_add(lock_ptr + bi * 32 + h, 1, sem='acq_rel', scope='gpu') == NV - 1:
+            j = tl.arange(0, NV)
+            for t in range(0, cnt):
+                r = bi * n + t
+                row = po_ptr + (r * 32 + h).to(tl.int64) * (128 + NV)
+                rs = tl.rsqrt(tl.sum(tl.load(row + 128 + j, volatile=True), 0) / 128 + 1e-6)
+                _gated(tl.load(row + d, volatile=True), rs, z_ptr, nw_ptr, o_ptr, r, sz, h, d)
+            tl.store(lock_ptr + bi * 32 + h, 0)
 
 
-def step(qkv, a, b, z, W, state, conv, slots, counts=None, write_state=True):
+NV = 4  # v slices per head in step: 3.6 vs 5.4 µs at T = 1, 19 vs 25 at n = 16 (sm_120, 4 warps; 8 slices no faster)
+_LOCKS, _COUNTS = {}, {}
+
+
+def _cached(cache, key, make):
+    """A per-device constant tensor, made once (outside any graph capture: a capture's warm-up run comes first)."""
+    t = cache.get(key)
+    if t is None:
+        t = cache[key] = make()
+    return t
+
+
+def step(qkv, a, b, z, W, state, conv, slots, counts=None, write_state=True, nv=None):
     B, n = qkv.shape[:2]
-    if counts is None:
-        counts = torch.full((B,), n, dtype=torch.int32, device=qkv.device)
+    nv = nv or NV
     assert conv.stride(1) == CONV and state.stride(1) == 128 * 128
     o = torch.empty(B, n, H * DV, dtype=torch.bfloat16, device=qkv.device)
-    _step_kernel[(B, H)](qkv, a, b, _sab(a, b), z, W['conv'].reshape(CONV, 4).contiguous(), W['A_log'], W['dt_bias'],
-                         W['norm'],
-                         state, state.stride(0), conv, conv.stride(0), slots, counts, o, n, int(write_state),
-                         num_warps=8)
+    po = torch.empty(B * n * H, DV + nv, device=qkv.device) if nv > 1 else o
+    assert B <= 128
+    lock = _cached(_LOCKS, qkv.device, lambda: torch.zeros(128 * H, dtype=torch.int32, device=qkv.device))  # (left 0)
+    if counts is None:
+        counts = _cached(_COUNTS, (qkv.device, n), lambda: torch.full((128,), n, dtype=torch.int32, device=qkv.device))
+    _step_kernel[(B, H, nv)](qkv, _rs(qkv), a, b, _sab(a, b), z, _rs(z), W['conv'].reshape(CONV, 4), W['A_log'],
+                             W['dt_bias'], W['norm'], state, state.stride(0), conv, conv.stride(0), slots,
+                             counts, o, po, lock, n, int(write_state), NV=nv, num_warps=8 if nv == 1 else 4)
     return o
 
 
 def compile_cases():
     t = dict(a_ptr='*bf16', b_ptr='*bf16', sab='i32', alog_ptr='*bf16', dtb_ptr='*bf16')
-    yield 'dn.conv', _conv_kernel, dict(qkv_ptr='*bf16', cw_ptr='*bf16', conv_ptr='*bf16', cs='i64', slot='i32',
-                                        y_ptr='*fp32', T='i32'), dict(BTC=16), 4
+    yield 'dn.conv', _conv_kernel, dict(qkv_ptr='*bf16', sq='i32', cw_ptr='*bf16', conv_ptr='*bf16', cs='i64',
+                                        slot='i32', y_ptr='*fp32', T='i32'), dict(BTC=16), 4
     yield 'dn.prep', _prep_kernel, dict(t, y_ptr='*fp32', w_ptr='*fp32', u_ptr='*fp32', gc_ptr='*fp32', T='i32'), \
         dict(BT=BT), 8
     yield 'dn.scan', _scan_kernel, dict(y_ptr='*fp32', w_ptr='*fp32', u_ptr='*fp32', gc_ptr='*fp32', st_ptr='*fp32',
                                         ss='i64', slot='i32', hs_ptr='*fp32', vn_ptr='*fp32', T='i32', NCH='i32'), \
         dict(BT=BT, BV=32), dict(num_warps=4, num_stages=1)
     yield 'dn.out', _out_kernel, dict(y_ptr='*fp32', gc_ptr='*fp32', hs_ptr='*fp32', vn_ptr='*fp32', z_ptr='*bf16',
-                                      nw_ptr="*bf16", o_ptr="*bf16", T="i32"), dict(BT=BT, BQ=BQ), 8
-    yield 'dn.step', _step_kernel, dict(t, qkv_ptr='*bf16', z_ptr='*bf16', cw_ptr='*bf16', nw_ptr='*bf16',
-                                        st_ptr='*fp32', ss='i64', conv_ptr='*bf16', cs='i64', slots_ptr='*i32',
-                                        cnt_ptr='*i32', o_ptr='*bf16', n='i32', write_state='i32'), {}, 8
+                                      sz='i32', nw_ptr="*bf16", o_ptr="*bf16", T="i32"), dict(BT=BT, BQ=BQ), 8
+    for nv in (1, NV):
+        yield f'dn.step NV={nv}', _step_kernel, dict(t, qkv_ptr='*bf16', sq='i32', z_ptr='*bf16', sz='i32',
+                                                     cw_ptr='*bf16', nw_ptr='*bf16', st_ptr='*fp32', ss='i64',
+                                                     conv_ptr='*bf16', cs='i64', slots_ptr='*i32', cnt_ptr='*i32',
+                                                     o_ptr='*bf16', po_ptr='*fp32', lock_ptr='*i32', n='i32',
+                                                     write_state='i32'), dict(NV=nv), 8 if nv == 1 else 4

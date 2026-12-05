@@ -106,6 +106,14 @@ def test_reproducible_and_batch_independent():
     t, p, k, m, s, st = params(6, temp=1.0, top_p=0.95, seed=100)
     one = sample.sample(x[3:4].contiguous(), t[3:4], p[3:4], k[3:4], m[3:4], s[3:4], st[3:4])
     assert one[0] == a[3]  # a row's draw doesn't depend on the other rows
+    # without top-k / top-p / min-p rows the thresholds pass is skipped: same draws, greedy and sampled rows mixed
+    t2 = torch.tensor([0.0, 1.0, 0.7, 0.0, 1.3, 1.0])
+    x[2, 100:200] = -float('inf')  # (grammar-masked tokens never win)
+    full = sample.sample(x, t2, torch.ones(6), torch.zeros(6, dtype=torch.int32), torch.zeros(6), s, st)
+    out = torch.empty(6, dtype=torch.int64)
+    lean = sample.sample(x, t2, torch.ones(6), torch.zeros(6, dtype=torch.int32), torch.zeros(6), s, st, sort=False,
+                         minp=False, out=out)
+    assert torch.equal(full, lean) and lean is out and torch.equal(lean[[0, 3]], x[[0, 3]].argmax(-1))
     st2 = st + 1
     c = sample.sample(x, t, p, k, m, s, st2)
     assert not torch.equal(a, c)  # the next step draws fresh noise

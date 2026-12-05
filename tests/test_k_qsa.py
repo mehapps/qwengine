@@ -94,9 +94,15 @@ def write_steps(pool, W, s, tbl, cuts, slot=1):
     for z in cuts + [len(s.k)]:
         P0 = torch.tensor([a], dtype=torch.int32)
         sl = slice(a, z)
-        qsa.write(s.k[sl], s.v[sl], s.iqk[sl, 512:], s.cos[sl], s.sin[sl], W, pool, LAYER, tbl[None], P0, itail, irope,
-                  slots)
-        qsa.commit_tail(itail, irope, slots, s.iqk[None, sl, 512:], s.cos[None, sl], s.sin[None, sl], P0)
+        if z - a == 1:  # a decode step: write() commits the tail itself (into irope_next, as Model._k_core)
+            irn = irope.clone()
+            qsa.write(s.k[sl], s.v[sl], s.iqk[sl, 512:], s.cos[sl], s.sin[sl], W, pool, LAYER, tbl[None], P0, itail,
+                      irope, slots, irn)
+            irope.copy_(irn)
+        else:
+            qsa.write(s.k[sl], s.v[sl], s.iqk[sl, 512:], s.cos[sl], s.sin[sl], W, pool, LAYER, tbl[None], P0, itail,
+                      irope, slots)
+            qsa.commit_tail(itail, irope, slots, s.iqk[None, sl, 512:], s.cos[None, sl], s.sin[None, sl], P0)
         a = z
 
 

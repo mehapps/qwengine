@@ -80,8 +80,13 @@ def kernel_ple(W, table, x, ids, cuts, consts3):
         emb = ple.fetch(table, rows).float() * table.scale
         kp = (emb @ W['ple.key_proj.weight'].T).bfloat16()
         v = (emb @ W['ple.value_proj.weight'].T).bfloat16()
+        # every other chunk arrives with a pending hyper-connection write-back (y, inj) that gate settles in place
+        y, inj = torch.randn(len(xc), 2048), torch.rand(len(xc), 4) + .5
+        prev = (y, inj) if len(out) % 2 else None
+        if prev is not None:
+            xc -= (y[:, None, :] * inj[:, :, None]).flatten(1)
         gated, normed = ple.gate(kp, v, xc, W['ple.norm_key.weight'], W['ple.norm_query.weight'],
-                                 W['ple.norm_conv.weight'])
+                                 W['ple.norm_conv.weight'], prev=prev)
         ple.conv(xc, gated, normed, W['ple.conv1d.weight'], hist, slots)
         ple.commit_ids(st, slots, chunk)
         ple.commit_hist(hist, slots, normed[None])

@@ -8,9 +8,9 @@
      it: graph and eager tok/s, 64 graph steps under torch.profiler
   3b. batched decode: 4 different prompts, B = 1..4 rows per step (graphs), aggregate tok/s per B; and batch
      invariance: one prompt in all 4 slots vs alone, greedy tokens equal and the first step's max |logit diff|
-  5. decode GEMV tile sweep: fp8.gemm at T = 1 on the decode shapes, each tile candidate timed in a CUDA graph of
-     100 calls -> µs and GB/s of weight read (picks fp8.tiles for small T); the same for moe.moe at T = 1 on layer
-     20's experts (moe.cfg for P <= 64)
+  5. decode tile sweep: fp8.gemm at T = 1 on the decode shapes (the fused projections included), each tile candidate
+     timed in a CUDA graph of 100 calls -> µs and GB/s of weight read (picks fp8.tiles for small T: by N only); the
+     same for the MoE decode GEMVs (moe.pairs, moe.GEMV candidates) at T = 1 and T = 16 on layer 20's experts
 Each profiled region prints: wall time; GPU busy time (union of kernel intervals) and the GPU idle rest, i.e. host-side
 gaps; host sync calls and graph launches by name; the top kernels by GPU time; the top host ops by self CPU time.
 Chrome traces (chrome://tracing or ui.perfetto.dev) go to QW_PROF_DIR (default prof/, gitignored).
@@ -179,48 +179,62 @@ def graph_us(fn, calls=100):
     return (time.perf_counter() - t) / (5 * calls) * 1e6
 
 
+L2_BYTES = 128 << 20  # >= the 5090's L2 (96 MB): sweeps cycle through this much weight so reads come from DRAM
+
+
 def moe_sweep(eng):
     from kernels import moe
     W = eng.model.E[20].k
-    x = torch.randn(1, 2048, device='cuda').bfloat16()
-    idx = torch.randperm(256, device='cuda')[:8].view(1, 8).int()
-    wts = torch.full((1, 8), 0.125, device='cuda')
     mb = 8 * (W['w13'][0].numel() + W['s13'][0].numel() + W['w2'][0].numel() + W['s2'][0].numel()) / 1e6
-    cands = [moe.cfg(8), (16, 64, 64, 128, 4), (16, 32, 128, 128, 4), (16, 64, 128, 128, 4), (16, 32, 64, 128, 8),
-             (16, 64, 64, 128, 8), (16, 32, 32, 128, 4), (16, 16, 64, 128, 4)]
-    print(f'5 MoE sweep (T = 1, 8 experts, {mb:.1f} MB): tiles (BM, BN13, BN2, BK, warps): µs / GB/s; first = moe.cfg')
-    for c in cands:
-        us = graph_us(lambda: moe.moe(x, idx, wts, W, tile=c))
-        print(f'   {str(c):24} {us:7.1f} µs  {mb * 1e3 / us:5.0f} GB/s', flush=True)
+    cands = [moe.GEMV, (8, 256, 32, 256, 4, 4), (16, 256, 32, 256, 4, 4), (8, 512, 32, 256, 4, 4),
+             (8, 256, 16, 256, 4, 4), (8, 256, 64, 256, 4, 4), (8, 256, 32, 512, 4, 4), (8, 256, 32, 256, 8, 8),
+             (4, 256, 32, 256, 2, 4)]
+    print(f'\n5 MoE decode sweep (moe.pairs, 8 random experts per token, {mb:.1f} MB at T = 1; L2 holds ~1/4 of a '
+          f'layer\'s experts, so expect some hits): GEMV tiles (BN13, BK13, BN2, BK2, warps13, warps2): µs at T = 1 / '
+          f'GB/s, µs at T = 16; first = moe.GEMV')
+    base, t1 = moe.GEMV, {}
+    for T in (1, 16):
+        x = torch.randn(T, 2048, device='cuda').bfloat16()
+        # distinct experts per call, cycled past L2 (as decode: each layer's experts come from DRAM)
+        idxs = [torch.stack([torch.randperm(256, device='cuda')[:8] for _ in range(T)]).int() for _ in range(32)]
+        for c in cands:
+            moe.GEMV = c
+            it = iter(range(1 << 30))
+            us = graph_us(lambda: moe.pairs(x, idxs[next(it) % 32], W))
+            if T == 1:
+                t1[c] = us
+            else:
+                print(f'   {str(c):28} {t1[c]:7.1f} µs {mb * 1e3 / t1[c]:5.0f} GB/s   T=16 {us:7.1f} µs', flush=True)
+    moe.GEMV = base
 
 
 def gemv_sweep():
     from kernels import fp8
-    shapes = {'dn qkv': (8192, 2048), 'dn z': (4096, 2048), 'dn out': (2048, 4096), 'shared gu': (1024, 2048),
-              'shared down': (2048, 512), 'dn a|b': (64, 2048), 'lm_head 64k rows': (65536, 2048)}
-    cands = [(16, 64, 128, 4), (16, 128, 128, 4), (16, 64, 64, 4), (16, 128, 64, 4), (16, 64, 256, 4),
-             (16, 64, 128, 8), (16, 128, 128, 8), (16, 256, 64, 8)]
-    print('\n5 GEMV sweep (T = 1, fp8): µs per call / GB/s; tiles (BT, BN, BK, warps); * = fp8.tiles(1)', flush=True)
+    shapes = {'dn qkv|z|a|b': (12352, 2048), 'qsa q|k|v': (9216, 2048), 'dn out': (2048, 4096),
+              'shared gu': (1024, 2048), 'shared down': (2048, 512), 'idx qk (bf16)': (640, 2048),
+              'router|gate (bf16)': (257, 2048), 'lm_head 64k rows': (65536, 2048)}
+    cands = [(1, 4, 512, 4), (16, 32, 256, 4, 4), (16, 32, 128, 4, 4), (16, 64, 256, 4, 4), (16, 32, 256, 4, 3),
+             (16, 64, 128, 4, 4), (16, 32, 512, 4, 3), (16, 32, 256, 8, 4)]
+    print('\n5 GEMM sweep (T = 1): µs per call / GB/s; tiles (BT, BN, BK, warps[, stages]), BN < 16 = GEMV; '
+          '* = fp8.tiles(1, N)', flush=True)
     print('   ' + ' ' * 18 + ''.join(f'{str(c[1:]):>16}' for c in cands))
     x = torch.randn(1, 8192, device='cuda').bfloat16()
     for name, (N, K) in shapes.items():
-        q = torch.randn(N, K, device='cuda').to(torch.float8_e4m3fn)
-        s, out, cells = torch.ones(N, device='cuda'), torch.empty(1, N, device='cuda').bfloat16(), []
+        w = torch.randn(N, K, device='cuda')
+        q, s = (w.bfloat16(), None) if 'bf16' in name else (w.to(torch.float8_e4m3fn), torch.ones(N, device='cuda'))
+        del w
+        qs = [q] + [q.clone() for _ in range(-(-L2_BYTES // q.nbytes))]  # cycled: each call reads from DRAM
+        out, cells = torch.empty(1, N, device='cuda').bfloat16(), []
         for c in cands:
-            fp8.gemm(x[:, :K], q, s, out, tile=c)
-            g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g):
-                for _ in range(100):
-                    fp8.gemm(x[:, :K], q, s, out, tile=c)
-            g.replay()
-            torch.cuda.synchronize()
-            t = time.perf_counter()
-            for _ in range(5):
-                g.replay()
-            torch.cuda.synchronize()
-            us = (time.perf_counter() - t) / 500 * 1e6
-            cells.append(f'{us:7.1f}/{N * K / us / 1e3:5.0f}{"*" if c == fp8.tiles(1) else " "}')
+            it = iter(range(1 << 30))
+            try:
+                us = graph_us(lambda: fp8.gemm(x[:, :K], qs[next(it) % len(qs)], s, out, tile=c))
+            except Exception:  # (a tile over the shared memory limit)
+                cells.append('n/a')
+                continue
+            cells.append(f'{us:7.1f}/{N * K * q.element_size() / us / 1e3:5.0f}{"*" if c == fp8.tiles(1, N) else " "}')
         print(f'   {name:18}' + ''.join(f'{c:>16}' for c in cells), flush=True)
+        del qs
 
 
 def main():
