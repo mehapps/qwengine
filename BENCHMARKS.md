@@ -12,14 +12,15 @@ Scripts: `tests/gpu_profile.py`, `tests/gpu_window_a.py`, `tests/gpu_window_b.py
 
 | case | tok/s |
 |---|---|
-| 1 request, short context, HTTP, spec off (`tests/gpu_spec.py`, 2026-12-05) | 204–213 |
+| 1 request, short context, HTTP, spec off (`tests/gpu_spec.py`, 2026-12-05, with PDL) | 206–226 |
 | 1 request, short context (after 100 tokens), engine level, before the 12-05 kernel work | 120.6 |
 | 1 request, after a 128k prompt, before the 12-05 kernel work | 107.2 |
 | batch of 2 / 3 / 4 (aggregate, engine level), before the 12-05 kernel work | 205.4 / 275.8 / 329.1 |
 | 4 concurrent requests through the HTTP server (574 tokens incl. prefill), before the 12-05 kernel work | 174 |
 
 The 2026-12-05 decode work (FP8 GEMV/MMA by weight width, per-pair MoE GEMV, ~1,520 -> ~700 launches per token) took a
-plain step from 8.6 to ~4.5 ms. Decode and spec-verify rows are bit-identical to the same row computed alone at T = 1
+plain step from 8.6 to ~4.5 ms; programmatic dependent launch (PDL) on the decode kernels then took it to ~4.3 ms
+(`QW_PDL=0` turns it off). Decode and spec-verify rows are bit-identical to the same row computed alone at T = 1
 (`tests/gpu_fp8_exact.py`, `tests/gpu_moe_exact.py`, `tests/gpu_decode_exact.py`). The 128k and batched rows were not
 re-measured after it. Graph decode equals eager decode token for token.
 
@@ -27,12 +28,20 @@ re-measured after it. Graph decode equals eager decode token for token.
 
 | prompt | spec off | spec on | tokens / verify step | drafts kept |
 |---|---|---|---|---|
-| code (320 tokens) | 213 tok/s | 440 tok/s (2.07x) | 4.78 | 73% |
-| prose (148 tokens) | 204 tok/s | 224 tok/s (1.10x) | 1.17 | 42% |
-| tool call (host-sampled: no speculation) | 209 tok/s | 222 tok/s | – | – |
+| code (320 tokens) | 223 tok/s | 428 tok/s (1.92x) | 4.71 | 69% |
+| prose (148 tokens) | 215 tok/s | 237 tok/s (1.10x) | 1.17 | 51% |
+| tools offered, `tool_choice` auto (65 tokens) | 212 tok/s | 233 tok/s (1.10x) | 1.38 | 67% |
+| json_schema, greedy (77 tokens) | 206 tok/s | 242 tok/s (1.17x) | 1.35 | 79% |
+| json_schema, seeded T 0.8 (82 tokens) | 206 tok/s | 217 tok/s (1.05x) | 1.39 | 65% |
+| forced tool call (56 tokens) | 225 tok/s | 262 tok/s (1.16x) | 1.47 | 94% |
+| presence_penalty 1.5, seeded T 0.7 (320 tokens) | 217 tok/s | 237 tok/s (1.09x) | 2.60 | 62% |
+| logprobs, top 3 (200 tokens) | 223 tok/s | 428 tok/s (1.92x) | 5.00 | 74% |
 
-Measured 2026-12-05 (before that day's decode work: code 114 -> 145, prose 112 -> 118). Output is identical with
-speculation on and off (greedy, and seeded sampling at T 0.8). The gate picks how many of the drafter's 7 drafts to
+Measured 2026-12-05 21:0x ET on the PDL build, single short runs (expect a few percent of noise). Every row speculates,
+including grammar (json_schema, forced tool call), penalties, logit_bias, min_p, min_tokens and logprobs: each draft
+row gets the sampler state plain decoding would have at that position, and host-sampled requests learn their own round
+costs, so the gate backs off when drafting doesn't pay. Output is identical with speculation on and off (greedy, and
+seeded sampling). The gate picks how many of the drafter's 7 drafts to
 verify (a stopping rule over widths 1..7) from learned costs, in plain steps of ~4.5 ms: drafter 0.5, verify fit 0.9;
 samples taken while a CUDA graph was captured are not learned. It keeps speculation from being slower than plain
 decode. On real traffic (first ~8 h after the change) it averaged ~3.8 tokens per round. Batched steps run plain.
