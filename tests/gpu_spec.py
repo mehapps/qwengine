@@ -6,9 +6,13 @@ request at a time except step 3). Stops at the first failure (exit 1).
    Prose (mostly plain steps once the gate turns the drafter off) must stay within 3% of spec off.
 3. Two requests at once: both complete, and both show plain steps (speculation only runs for a request decoding
    alone); with QW_MAX_BATCH=1 they run one after the other, which is reported as such.
-4. /metrics: the spec counters and VRAM.
+4. Requests sampled on the host or with sampler state (speculating since the per-row state work): json_schema greedy +
+   seeded T 0.8, a forced tool call, presence_penalty 1.5 + seeded sampling, logprobs (top 3): spec off == on
+   (logprob entries included), with tok/s and acceptance; none more than 3% slower than spec off, and at least one of
+   them must run verify rounds.
+5. /metrics: the spec counters and VRAM.
 Concurrent traffic from other clients makes steps plain too, so tok/s is noisy; exactness doesn't depend on it.
-Run: QW_URL=http://127.0.0.1:30000 python tests/gpu_spec.py   (~3-5 min)"""
+Run: QW_URL=http://127.0.0.1:30000 python tests/gpu_spec.py   (~5-8 min)"""
 import json
 import os
 import sys
@@ -29,6 +33,14 @@ CODE = '''def parse(s):
         out.append((k.strip(), v.strip()))
     return out
 '''
+SCHEMA = {'type': 'object', 'properties': {
+    'name': {'type': 'string'}, 'language': {'type': 'string'}, 'year': {'type': 'integer'},
+    'features': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['name', 'language', 'year', 'features'],
+    'additionalProperties': False}
+JSON = dict(messages=[{'role': 'user', 'content': 'Describe the Rust programming language as JSON: name, language '
+                                                  'family, first release year, and eight key features.'}],
+            reasoning_effort='none', max_tokens=300,
+            response_format={'type': 'json_schema', 'json_schema': {'name': 'lang', 'schema': SCHEMA, 'strict': True}})
 PROMPTS = {
     'code': dict(messages=[{'role': 'user', 'content': 'Write a Python function that merges overlapping intervals, '
                                                       'with a docstring and three doctests.'}],
@@ -59,9 +71,10 @@ def post(body):
 
 
 def view(out):
-    msg, u = out['choices'][0]['message'], out['usage']
+    ch, u = out['choices'][0], out['usage']
+    msg = ch['message']
     calls = [(c['function']['name'], c['function']['arguments']) for c in msg.get('tool_calls') or []]
-    return msg.get('content'), msg.get('reasoning_content'), calls, u['completion_tokens']
+    return msg.get('content'), msg.get('reasoning_content'), calls, u['completion_tokens'], ch.get('logprobs')
 
 
 def speed(out):
@@ -122,9 +135,38 @@ def main():
     else:
         print(f'3 two at once: both done, batched steps ran plain: {detail}', flush=True)
 
+    host = {'json_schema greedy': dict(JSON, temperature=0),
+            'json_schema seeded T0.8': dict(JSON, temperature=0.8, top_p=0.95, seed=7),
+            'forced tool call': dict(PROMPTS['tool'], temperature=0, reasoning_effort='none',
+                                     tool_choice={'type': 'function', 'function': {'name': 'edit_file'}}),
+            'presence 1.5 seeded T0.7': dict(PROMPTS['code'], temperature=0.7, top_p=0.95, seed=3,
+                                             presence_penalty=1.5),
+            'logprobs (top 3)': dict(PROMPTS['code'], temperature=0, max_tokens=200, logprobs=True, top_logprobs=3)}
+    rounds = 0
+    for name, body in host.items():
+        off, on = post(dict(body, spec=False)), post(body)
+        if view(off) != view(on):
+            fail(f'{name}: output differs with speculation:\n off {view(off)[:4]}\n on  {view(on)[:4]}')
+        if name.startswith('json'):
+            json.loads(view(on)[0])
+        if name.startswith('forced') and not view(on)[2]:
+            fail(f'forced tool call: no call: {view(on)[:3]}')
+        if name.startswith('logprobs') and not (view(on)[4] or {}).get('content'):
+            fail('logprobs: no logprob entries')
+        (t0, _, _), (t1, tm, per) = speed(off), speed(on)
+        rounds += tm.get('spec_rounds', 0)
+        kept = tm.get('spec_kept', 0) / max(tm.get('spec_drafted', 0), 1)
+        print(f'4 {name}: identical ({view(on)[3]} tokens); decode {t0:.0f} -> {t1:.0f} tok/s ({t1 / t0:.2f}x); '
+              f'{per:.2f} tokens/step; verify rounds {tm.get("spec_rounds", 0)}, plain steps {tm.get("spec_plain", 0)}, '
+              f'drafts kept {kept:.0%}', flush=True)
+        if t1 < 0.97 * t0:  # the host cost model must stop rounds that lose (as prose's gate does)
+            fail(f'{name} with speculation on decodes at {t1:.0f} tok/s, more than 3% under spec off ({t0:.0f})')
+    if not rounds:
+        fail('no verify round ran in step 4: the host-sampled requests still never speculate')
+
     m1 = metrics()
     d = {k[len('qwengine_spec_'):-len('_total')]: m1[k] - m0.get(k, 0) for k in m1 if k.startswith('qwengine_spec_')}
-    print(f'4 /metrics spec counters during this run (all clients): {d}; '
+    print(f'5 /metrics spec counters during this run (all clients): {d}; '
           f'VRAM allocated {m1.get("qwengine_vram_allocated_bytes", 0) / 2 ** 30:.2f} GiB; learned costs: plain step '
           f'{m1.get("qwengine_last_spec_plain_ms", 0):.2f} ms, drafter {m1.get("qwengine_last_spec_cost_draft", 0):.2f}, '
           f'verify fit {m1.get("qwengine_last_spec_cost_fit", 0):.2f} (in plain steps)', flush=True)

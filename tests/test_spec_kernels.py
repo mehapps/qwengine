@@ -5,6 +5,8 @@ verifies the same 4 tokens in one call, then commits:
 - all 4 rows: logits rows == step()'s (torch.equal), sampled tokens == step()'s (greedy and seeded sampling), and the
   recurrent state / positions / PLE context afterwards == slot 0's;
 - 2 rows, then step() for the other 2: same logits and the same final state (a partial accept replays only its rows).
+Also with presence / frequency / repetition penalties + logit_bias on repeated tokens (row i counts the drafts before
+it; commit(count=True) leaves the slot's counts as the steps did).
 Run: TRITON_INTERPRET=1 QW_MODEL=... PATH=$PWD/.venv/bin:$PATH python tests/test_spec_kernels.py (~10 min)"""
 import os
 import sys
@@ -23,7 +25,7 @@ V, STATE = 2048, ('dn', 'conv', 'pconv', 'itail', 'irope')
 
 def state(dec, k):
     s = dec.seqs[k]
-    return [getattr(dec.state, n)[k].clone() for n in STATE] + [s.pos, s.rpos, s.ple]
+    return [getattr(dec.state, n)[k].clone() for n in STATE] + [dec.counts[k].clone(), s.pos, s.rpos, s.ple]
 
 
 def same_state(a, b):
@@ -39,15 +41,20 @@ def main():
     g = torch.Generator().manual_seed(3)
     ids = torch.randint(0, 200000, (9,), generator=g).tolist()
     toks = torch.randint(0, V, (4,), generator=g).tolist()
+    toks[2:] = [toks[0], toks[0]]  # repeats: the penalties bite
     tbl = pool.new_table()
     assert pool.reserve(tbl, 32)
     seq = model.Seq(m.dev, tbl.t, kern=True)
     m.forward(seq, ids, model.mrope_positions(ids))
     ok = True
-    for name, sp in (('greedy', (0.0, 1.0, 0, 0.0, 1.0, 0.0, 0.0, 0)),
-                     ('sampled', (0.8, 0.9, 50, 0.0, 1.0, 0.0, 0.0, 1234))):
+    bias = (torch.tensor([toks[1], 7]), torch.tensor([3.0, -2.0]))
+    for name, sp, b in (('greedy', (0.0, 1.0, 0, 0.0, 1.0, 0.0, 0.0, 0), None),
+                        ('sampled', (0.8, 0.9, 50, 0.0, 1.0, 0.0, 0.0, 1234), None),
+                        ('penalties + bias, greedy', (0.0, 1.0, 0, 0.0, 1.3, 0.5, 1.5, 0), bias),
+                        ('penalties + bias + min_p, sampled', (0.8, 1.0, 0, 0.05, 1.3, 0.5, 1.5, 99), bias)):
+        pen = sp[4:7] != (1.0, 0.0, 0.0)
         dec = model.Decoder(m, 2)
-        dec.load(0, seq)
+        dec.load(0, seq, b)
         want, wtok = [], []
         for t in toks:
             lg, tk = dec.step([(0, t, sp)])
@@ -55,17 +62,17 @@ def main():
             wtok += tk
         end = state(dec, 0)
 
-        dec.load(1, seq)  # all 4 rows accepted
+        dec.load(1, seq, b)  # all 4 rows accepted
         lg, tk, taps = dec.verify(1, toks, sp)
         rows = all(torch.equal(lg[i], want[i]) for i in range(4))
-        dec.commit(1, toks, 4)
+        dec.commit(1, toks, 4, count=pen)
         full = rows and tk == wtok and same_state(state(dec, 1), end) and taps.shape == (4, len(model.TAPS), 2048)
         print(f'{name}: verify rows == step rows {rows}, tokens {tk} == {wtok}, state after commit(4) == step: {full}',
               flush=True)
 
-        dec.load(1, seq)  # 2 rows accepted, then plain steps
+        dec.load(1, seq, b)  # 2 rows accepted, then plain steps
         dec.verify(1, toks, sp)
-        dec.commit(1, toks, 2)
+        dec.commit(1, toks, 2, count=pen)
         lgs = [dec.step([(1, t, sp)])[0][0].clone() for t in toks[2:]]
         part = torch.equal(lgs[0], want[2]) and torch.equal(lgs[1], want[3]) and same_state(state(dec, 1), end)
         print(f'{name}: commit(2) + 2 steps == 4 steps (logits, state): {part}', flush=True)

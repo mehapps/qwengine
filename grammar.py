@@ -76,6 +76,57 @@ def mask_rows(lg, cons):
             lg[g] = lg.index_select(0, g).masked_fill_(~ok, float('-inf'))
 
 
+DEAD = 'dead'  # walk(): a row after the draft finished the constraint (never sampled: the request is done there)
+_WALK_BITS = []
+
+
+def walk(c, draft):
+    """Speculative verify rows of constraint c: row j must be masked as plain decoding would after accepting draft[:j].
+    Walks c along the draft, cut at its first token c refuses (the target can't sample it there: every later row is
+    unreachable) or after one that finishes c (no row after it is ever sampled), then restores c exactly: matcher
+    tokens rolled back (no jump-forward is used, so accept_token is the only matcher side effect), state and done
+    reset, a matcher created on the way dropped. -> (drafts kept n, per-row states [n + 1]: None = the 'json' state,
+    its bitmask in bits[j]; DEAD; else the state to mask() row j with), bits [rows, words] int32 (host)."""
+    if not _WALK_BITS or len(_WALK_BITS[0]) < len(draft) + 1:
+        _WALK_BITS[:] = [xgr.allocate_token_bitmask(max(17, len(draft) + 1), VOCAB)]
+    bits, saved, m0, n0 = _WALK_BITS[0], (c.state, c.done, c.m), c.m, 0
+    rows, n = [], 0
+    try:
+        while True:
+            if c.done:
+                rows.append(DEAD)
+                break
+            if c.state == 'json':
+                c.m.fill_next_token_bitmask(bits, n)
+                rows.append(None)
+            else:
+                rows.append(c.state)
+            if n == len(draft):
+                break
+            on0 = c.state == 'json' and c.m is m0
+            if not c.accept(draft[n], check=True):
+                break
+            n0 += on0
+            n += 1
+    finally:
+        if n0:
+            m0.rollback(n0)
+        c.state, c.done, c.m = saved
+    return n, rows, bits
+
+
+def mask_spec(lg, c, rows, bits):
+    """lg [len(rows), VOCAB] float: row j masked as walk() recorded (DEAD rows left alone), in place."""
+    js = [j for j, s in enumerate(rows) if s is None]
+    if js:
+        ok = unpack(bits[js], lg.device)
+        g = torch.tensor(js, device=lg.device)
+        lg[g] = lg.index_select(0, g).masked_fill_(~ok, float('-inf'))
+    for j, s in enumerate(rows):
+        if s is not None and s != DEAD:
+            c.mask(lg[j], s)
+
+
 def unpack(bits, dev, non_blocking=False):
     """Host bitmask [R, words] int32 -> allowed [R, VOCAB] bool on dev (one copy; non_blocking needs pinned bits)."""
     sh = _SHIFTS.get(dev)
@@ -149,8 +200,9 @@ class ToolCall:
     def _thought(self, s):
         return self.think_max is not None and s[1] >= self.think_max
 
-    def mask(self, logits):
-        s = self.state
+    def mask(self, logits, s=None):
+        """s: mask as in that (non-'json') state instead of the current one (speculative rows: mask_spec)."""
+        s = self.state if s is None else s
         if s == 'json':
             mask_rows(logits[None], [self])
         elif s == 'start':
@@ -200,8 +252,8 @@ class Json:
         self.bits = xgr.allocate_token_bitmask(1, VOCAB)
         self.done = False
 
-    def mask(self, logits):
-        """logits [VOCAB] float, masked in place."""
+    def mask(self, logits, s=None):
+        """logits [VOCAB] float, masked in place (s: as ToolCall.mask)."""
         if self.state == 'json':
             mask_rows(logits[None], [self])
         else:

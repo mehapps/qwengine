@@ -881,7 +881,7 @@ class Decoder:
         self.seqs = [Seq(dev, self.tbl[k], True, self.state, k) for k in range(S)]
         V = self.V = len(m.lm_head)
         self.bias, self.counts = torch.zeros(S, V, device=dev), torch.zeros(S, V, dtype=torch.int32, device=dev)
-        self.seen = torch.zeros(S, V, dtype=torch.uint8, device=dev)  # repetition penalty: output tokens only
+        self.seen = torch.zeros(R, V, dtype=torch.uint8, device=dev)  # repetition penalty: output tokens only
         self.one = torch.ones(S, dtype=torch.int32, device=dev)
         self.lg, self.tok = torch.empty(R, V, device=dev), torch.zeros(R, dtype=torch.long, device=dev)
         self.tok_h = torch.zeros(R, dtype=torch.long, pin_memory=cuda)
@@ -951,30 +951,32 @@ class Decoder:
         """Speculative verify (ARCHITECTURE §5) of toks = [anchor] + drafts in slot k: every row's logits and the
         device sampler's token for it (row i drawn as plain decoding would at position pos + i, same seed and step), and
         the rows' drafter taps. K/V rows are written (by position: rejected ones are overwritten later); the recurrent
-        state, histories and positions are untouched until commit(). sp: step()'s sampler tuple (penalties / bias
-        unsupported: the caller only speculates without them). -> (logits [n, V], n host ints, taps [n, 5, 2048])."""
+        state, histories and positions are untouched until commit(). sp: step()'s sampler tuple; with penalties row i
+        counts the slot's tokens + toks[:i + 1] (what step() would have counted there; the slot's counts are untouched
+        until commit(count=True)). -> (logits [n, V], n host ints, taps [n, 5, 2048])."""
         m, H, s, n = self.m, self.h, self.seqs[k], len(toks)
         assert 1 < n <= VMAX
         r16, _ = ngram_rows(toks, s.ple, *m.ple_hash)
         H['pe'][:n] = torch.from_numpy(m.ple_table.gather(r16.flatten().numpy())).view(n, -1)
         H['emb'][:n] = m.embed_w[torch.tensor(toks)]
-        temp, top_p, top_k, min_p, _, _, _, seed = sp
+        temp, top_p, top_k, min_p, rep, freq, pres, seed = sp
         H['P0'][0], H['slots'][0], H['slots64'][0] = s.pos, k, k
-        for name, v in (('temp', temp), ('top_p', top_p), ('top_k', top_k), ('min_p', min_p),
-                        ('seed', seed & 0x7FFFFFFFFFFFFFFF)):
+        for name, v in (('temp', temp), ('top_p', top_p), ('top_k', top_k), ('min_p', min_p), ('rep', rep),
+                        ('freq', freq), ('pres', pres), ('seed', seed & 0x7FFFFFFFFFFFFFFF)):
             H[name][:n] = v
         H['tok'][:n] = torch.tensor(toks)
         H['step'][:n] = torch.arange(s.pos + 1, s.pos + n + 1)
         H['cos'][:n], H['sin'][:n] = ref.mrope_cos_sin(torch.arange(s.rpos, s.rpos + n).expand(3, n))
         sort = temp > 0 and (0 < top_k < self.V or top_p < 1)
-        self._launch(('v', n, self._ng(s.pos + n), sort, temp > 0 and min_p > 0), n)
+        pen = rep != 1 or freq != 0 or pres != 0 or k in self.has_bias
+        self._launch(('v', n, self._ng(s.pos + n), sort, pen, temp > 0 and min_p > 0), n)
         return self.lg[:n], self.tok_h[:n].tolist(), self.taps[:n]
 
-    def commit(self, k, toks, a):
+    def commit(self, k, toks, a, count=False):
         """After verify(k, toks): advance slot k by its first a rows (anchor + accepted drafts) from verify's recorded
         inputs: DeltaNet states replayed (deltanet.step counts=a: bit-identical to plain decode), conv / PLE /
         indexer-tail histories, positions and the PLE n-gram context. One CUDA graph per n (~100 small launches):
-        a only reaches the kernels through the device count buffer."""
+        a only reaches the kernels through the device count buffer. count: the a rows join the slot's penalty counts."""
         M, s, n = self.m, self.seqs[k], len(toks)
         self.cnt.fill_(a)
         key = ('c', n)
@@ -984,6 +986,9 @@ class Decoder:
         g.replay() if g is not None else self._commit_body(n)
         s.pos, s.rpos = s.pos + a, s.rpos + a
         s.ple = ngram_rows(toks[:a], s.ple, *M.ple_hash)[1]
+        if count:
+            t = torch.tensor(toks[:a], device=self.counts.device)
+            self.counts[k].index_add_(0, t, torch.ones_like(t, dtype=self.counts.dtype))
 
     def _commit_body(self, n):
         M, K, st, d = self.m, self.m.K, self.state, self.d
@@ -1027,7 +1032,7 @@ class Decoder:
         if key[0] == 'c':
             self._commit_body(key[1])
         elif key[0] == 'v':
-            self._body(1, key[2], key[3], False, key[4], n=key[1], verify=True)
+            self._body(1, key[2], key[3], key[4], key[5], n=key[1], verify=True)
         else:
             self._body(*key)
 
@@ -1041,7 +1046,13 @@ class Decoder:
                             B=B, n=n, decode=True, ng=ng, one=self.one[:B], verify=verify, rec=self.rec,
                             taps=self.taps[:rows])
         lg = self.m._k_core(v, d['emb'], d['pe'], d['cos'], d['sin'], last=False, out=self.lg[:rows])
-        if pen:  # (a verify runs only for requests without bias / penalties)
+        if pen and verify:  # row i counts the slot's tokens + the fed toks[:i + 1]; the slot's counts wait for commit
+            cnt = torch.zeros(rows, self.V, dtype=torch.int32, device=lg.device)
+            cnt.scatter_(1, d['tok'][:, None], 1)
+            cnt = cnt.cumsum(0, dtype=torch.int32) + self.counts.index_select(0, sl)
+            K.sample.process(lg, self.bias.index_select(0, sl).expand(rows, -1).contiguous(), cnt, self.seen[:rows],
+                             d['rep'], d['freq'], d['pres'])
+        elif pen:
             self.counts.view(-1).scatter_add_(0, sl * self.V + d['tok'], self.one[:B])  # the fed token is an output
             K.sample.process(lg, self.bias.index_select(0, sl), self.counts.index_select(0, sl), self.seen[:B],
                              d['rep'], d['freq'], d['pres'])

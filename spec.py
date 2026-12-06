@@ -26,6 +26,8 @@ import time
 import numpy as np
 import torch
 
+import grammar
+
 MAX_BATCH = 3   # no speculation at >= 3 concurrent decodes (inkgine measured break-even there)
 # Relative cost of a verify step with k drafts (k + 1 rows) vs a plain step, plus a drafter round (DRAFT) when the
 # drafter ran. shortcut: byte estimates, window C measures them: an 8-row verify reads ~2.5-3x a plain step (§8, the
@@ -116,8 +118,8 @@ class Copy:
     the match length (1, 2-3, 4-7, 8-15, 16+). shortcut: prior guesses (inkgine's); they adapt per request."""
     EDGES, PRIOR = (2, 4, 8, 16), (0.05, 0.2, 0.45, 0.7, 0.85)
 
-    def __init__(self, ema=0.1):
-        self.c, self.ema = list(self.PRIOR), ema
+    def __init__(self, ema=0.1, cost=cost):
+        self.c, self.ema, self.cost = list(self.PRIOR), ema, cost
 
     def bucket(self, n):
         return sum(n >= e for e in self.EDGES)
@@ -129,7 +131,7 @@ class Copy:
         for m in range(1, mcap + 1):
             reach *= self.c[b]
             tok += reach
-            if tok / cost('copy', m) > best[1] / cost('copy', best[0]):
+            if tok / self.cost('copy', m) > best[1] / self.cost('copy', best[0]):
                 best = (m, tok)
         return best
 
@@ -151,8 +153,8 @@ class Gate:
     # spec_eval.py gate (edited target, code / prose / tool greedy texts, 460 rows): 0 .09 .50 .53 .56 .62 .61 .79 .94
     PRIOR = (0.05, 0.1, 0.45, 0.5, 0.55, 0.6, 0.65, 0.8, 0.94)
 
-    def __init__(self, ema=0.05, probe=16):
-        self.ema, self.probe, self.a = ema, probe, list(self.PRIOR)
+    def __init__(self, ema=0.05, probe=16, cost=cost):
+        self.ema, self.probe, self.a, self.cost = ema, probe, list(self.PRIOR), cost
         self.gain, self.idle = 1.5, 0
 
     def bin(self, c):
@@ -164,13 +166,13 @@ class Gate:
         for j in range(w):
             reach *= self.a[self.bin(conf[min(j, m)])]
             tok += reach
-        return tok / cost('draft', w)
+        return tok / self.cost('draft', w)
 
     def pick(self, conf, cap):
         """Take one more draft while some wider round beats stopping now (stopping at 0: a plain step after the drafter
         round, which is already paid)."""
         n = min(cap, len(conf))
-        m, here = 0, 1.0 / cost('draft', 0)
+        m, here = 0, 1.0 / self.cost('draft', 0)
         while m < n and max(self.rate(conf, w, m) for w in range(m + 1, n + 1)) > here:
             m += 1
             here = self.rate(conf, m, m)
@@ -188,7 +190,7 @@ class Gate:
         for i in range(min(m, kept + 1)):
             b = self.bin(conf[i])
             self.a[b] += self.ema * ((i < kept) - self.a[b])
-        self.gain += 0.2 * ((1.0 + kept) / (cost('draft', m)) * STEP[0] - self.gain)
+        self.gain += 0.2 * ((1.0 + kept) / (self.cost('draft', m)) * STEP[0] - self.gain)
         # a failed probe backs off (16, 32, .. 128 steps), so text that never drafts well pays almost nothing
         self.probe = 16 if self.gain > 1.0 else min(2 * self.probe, 128)
 
@@ -277,16 +279,17 @@ class Spec:
     """One request's speculation: the integration surface for the engine's decode loop (module doc).
     df: a dflash2.DFlash2 shared by all requests (None: copies only). enabled=False (the request's `spec: false`)
     makes propose() always return []. pre: an OpenAI `prediction` (copied first). fixed=k: always k drafter drafts
-    (no gate, no copy; offline measurements)."""
+    (no gate, no copy; offline measurements). cost: the round cost model (default cost(); Runner gives host-sampled
+    requests their own)."""
 
     def __init__(self, df, prompt_ids, temperature=0.0, top_p=1.0, top_k=0, enabled=True, pre=(), stop=(), fixed=None,
-                 start=0, want_q=True):
+                 start=0, want_q=True, cost=cost):
         """start: the first prompt position whose taps prefill() will see (a restored prefix has none). want_q=False:
         the engine settles drafts against its own samples (settle()), so propose() builds no q."""
         self.df, self.enabled, self.stop, self.fixed, self.want_q = df, enabled, tuple(stop), fixed, want_q
         self.temperature, self.top_p, self.top_k = temperature, top_p, top_k
         self.look = Lookup(prompt_ids, pre=pre)
-        self.copy, self.gate = Copy(), Gate()
+        self.copy, self.gate, self.cost = Copy(cost=cost), Gate(cost=cost), cost
         self.st = df.state(start) if df is not None and enabled else None
         self.last = None  # (source, detail) of the last proposal, for commit()
         self.pend, self.npend = None, 0  # plain-step taps not yet in the drafter context (commit_plain)
@@ -318,7 +321,8 @@ class Spec:
             m = len(d.ids) if self.fixed else self.gate.pick(d.conf, min(7, cap))
             self.last = ('draft', d, m)
             # (the drafter round is paid either way: a copy instead would cost it too)
-            if m and (self.fixed or self.gate.rate(d.conf, m, m) >= copy[1] / (cost('copy', copy[0]) + DRF[0])):
+            drf = self.cost('draft', 0) - self.cost('copy', 0)
+            if m and (self.fixed or self.gate.rate(d.conf, m, m) >= copy[1] / (self.cost('copy', copy[0]) + drf)):
                 q = None
                 if self.temperature > 0 and self.want_q:
                     q = torch.zeros(m, self.df.V).scatter_(1, d.cand[:m], d.q[:m])
@@ -380,11 +384,14 @@ class Spec:
 
 
 class Runner:
-    """The engine's decode step with speculation (Engine.spec; ARCHITECTURE §8). A request decoding alone with the
-    plain device sampler (no grammar, logprobs, penalties, logit_bias, min_p, min_tokens) gets drafts (DFlash2 or a
-    prompt / `prediction` copy), one verify forward over anchor + drafts, settle() against the target's own sample of
-    each row (the output equals plain decoding token for token, greedy or seeded), then the accepted rows are
-    committed. Anything else runs the plain step, whose rows still extend the drafters' context."""
+    """The engine's decode step with speculation (Engine.spec; ARCHITECTURE §8). A request decoding alone gets drafts
+    (DFlash2 or a prompt / `prediction` copy), one verify forward over anchor + drafts, settle() against the target's
+    own sample of each row (the output equals plain decoding token for token, greedy or seeded), then the accepted rows
+    are committed. Each row is sampled by the sampler plain decoding uses, in the state it would have there: the device
+    sampler (penalty counts + the drafts before the row, logit_bias, min_p: Decoder.verify), or for host-sampled
+    requests (grammar, logprobs, min_tokens) Engine.take_rows, with the grammar walked along the drafts (grammar.walk;
+    drafts cut at the first token it refuses). Batches of 2+ run the plain step, whose rows still extend the drafters'
+    context."""
 
     def __init__(self, eng):
         import dflash2
@@ -395,6 +402,9 @@ class Runner:
         self.df = dflash2.DFlash2(head, m.embed_w, device=m.dev)
         self.n = dict(rounds=0, drafted=0, kept=0, plain=0, tokens=0)  # /metrics: qwengine_spec_*_total
         self.t_plain = None  # EMA wall time of a lone plain step (kernel path): the unit of cost()
+        # host-sampled requests (grammar / logprobs / min_tokens) per kind (grammar?, logprobs?, sampled?): EMA wall
+        # times of their own plain step, drafter round and per-row host work of a verify (_hcost; kept out of cost())
+        self.host = {}
         self.sync = torch.cuda.synchronize if m.dev.type == 'cuda' else (lambda: None)
 
     def _caps(self, eng):
@@ -418,12 +428,41 @@ class Runner:
             VER[n] = x if n not in VER else VER[n] + a * (x - VER[n])
             FIT[0] += a * (x / STEP[n] - FIT[0])
 
+    def _hkind(self, r):
+        k = (r.cons is not None, r.lp is not None, bool(r.temperature and r.temperature > 0))
+        return self.host.setdefault(k, dict(plain=None, draft=None, row=None))
+
+    def _hcost(self, h, kind, n):
+        """cost() for a host-sampled request, in units of its own plain step: a verify of n is the device verify
+        (cost('copy', n) plain steps) + the measured host work per row x (n + 1); a drafter round its measured
+        time. Until both plain steps are measured: cost()."""
+        tp, hp = self.t_plain, h['plain']
+        if tp is None or hp is None:
+            return cost(kind, n)
+        v = hp if n == 0 else cost('copy', n) * tp + (n + 1) * (max(hp - tp, 0.0) if h['row'] is None else h['row'])
+        if kind == 'draft':
+            v += DRF[0] * tp if h['draft'] is None else h['draft']
+        return v / hp
+
+    def _hfit(self, r, kind, t, n=0):
+        h, a = self._hkind(r), 0.1
+        if kind == 'verify':  # per-row host work: the round's excess over the device verify
+            if self.t_plain is None:
+                return
+            t = max(t - cost('copy', n) * self.t_plain, 0.0) / (n + 1)
+            kind = 'row'
+        h[kind] = t if h[kind] is None else h[kind] + a * (t - h[kind])
+
     def new(self, r, P):
         """r's Spec (drafter context from prompt position P on), or None when r can't speculate."""
-        if not r.spec_on or r.on_host or r.pen is not None or r.bias is not None or r.min_p:
+        if not r.spec_on:
             return None
+        c = cost
+        if r.on_host:
+            h = self._hkind(r)
+            c = lambda kind, n: self._hcost(h, kind, n)  # noqa: E731
         return Spec(self.df, r.ids, float(r.temperature or 0), 1.0 if r.top_p is None else float(r.top_p),
-                    int(r.top_k or 0), pre=r.pred, start=P, want_q=False)
+                    int(r.top_k or 0), pre=r.pred, start=P, want_q=False, cost=c)
 
     def step(self, eng, reqs):
         looked = set()
@@ -431,58 +470,79 @@ class Runner:
             r = reqs[0]
             seed, pos = r.seed & 0x7FFFFFFFFFFFFFFF, r.seq.pos  # the device sampler's noise at each draft position
             noise = (seed, pos + 1) if r.temperature and r.temperature > 0 else None  # draft row j: gumbel at pos+1+j
+            if noise and r.on_host:  # host rows draw with engine.pos_noise: Exp(1) E, i.e. Gumbel rows -log E
+                import engine
+                n0, V = len(r.ids) + len(r.out), len(eng.model.lm_head)
+                noise = lambda k: -torch.stack([engine.pos_noise(r.seed, n0 + i, V, eng.dev)  # noqa: E731
+                                                for i in range(k)]).log()
             c0, t0 = self._caps(eng) if eng.dec is not None else 0, time.perf_counter()
             d, _ = r.sp.propose(r.out[-1], left=r.max_tokens - len(r.out), batch=1, noise=noise)
             # (draft() ends synced; a round that also appended many buffered plain rows isn't a drafter round's cost)
             if eng.dec is not None and r.sp.last is not None and r.sp.last[0] == 'draft' and r.sp.flushed <= 8 \
                     and self._caps(eng) == c0:
-                self._fit('draft', 0, time.perf_counter() - t0)
+                t = time.perf_counter() - t0
+                self._hfit(r, 'draft', t) if r.on_host else self._fit('draft', 0, t)
+            g, t0 = None, time.perf_counter()
+            if d and r.cons is not None:
+                try:
+                    n, rows, bits = grammar.walk(r.cons, d)
+                except Exception as e:  # (as a mask failure in _take: only this request fails)
+                    return eng._fail_one(r, e)
+                d, g = d[:n], (rows[:n + 1], bits)
             if d:
-                return self._verify(eng, r, d)
+                return self._verify(eng, r, d, g, t0)
             looked.add(id(r))
         c0, t0 = self._caps(eng) if eng.dec is not None else 0, time.perf_counter()
         self._plain(eng, reqs, looked)
         if eng.dec is not None and len(reqs) == 1 and self._caps(eng) == c0:  # (the step ends with its host sync)
-            self._fit('plain', 0, time.perf_counter() - t0)
+            if reqs[0].on_host:
+                self._hfit(reqs[0], 'plain', time.perf_counter() - t0)
+            else:
+                self._fit('plain', 0, time.perf_counter() - t0)
 
-    def _verify(self, eng, r, d):
-        toks = [r.out[-1]] + d
+    def _verify(self, eng, r, d, g=None, tw=None):
+        """g: grammar.walk's (rows, bits) for r's constraint; tw: when the walk started (host rounds' cost)."""
+        toks, infos, rows = [r.out[-1]] + d, None, g or (None, None)
         if eng.dec is not None:
             c0, t0 = self._caps(eng), time.perf_counter()
-            _, sampled, taps = eng.dec.verify(r.slot, toks, eng.sampler(r))
+            lg, sampled, taps = eng.dec.verify(r.slot, toks, eng.sampler(r))
+            if r.on_host:
+                try:
+                    sampled, infos = eng.take_rows(r, lg, d, *rows)
+                except Exception as e:
+                    return eng._fail_one(r, e)
             out = settle(d, sampled)
-            eng.dec.commit(r.slot, toks, len(out))
+            # (device penalties count the fed tokens: the committed rows join the slot's counts)
+            eng.dec.commit(r.slot, toks, len(out), count=r.pen is not None and not r.on_host)
             r.sp.commit(taps, d, out)
             self.sync()  # (one sync per round, so commit's GPU time is measured with it)
-            if self._caps(eng) == c0:
-                self._fit('verify', len(d), time.perf_counter() - t0)
+            if self._caps(eng) == c0:  # (host-sampled rounds: their own cost model, the shared one stays the device's)
+                if r.on_host:
+                    self._hfit(r, 'verify', time.perf_counter() - (tw or t0), len(d))
+                else:
+                    self._fit('verify', len(d), time.perf_counter() - t0)
         else:
-            out, taps = self._verify_torch(eng, r, toks, d)
+            out, infos, taps = self._verify_torch(eng, r, toks, d, rows)
             r.sp.commit(taps, d, out)
         self._count(r, rounds=1, drafted=len(d), kept=len(out) - 1, tokens=len(out))
-        eng.accept(r, out)
+        eng.accept(r, out, infos)
 
     @staticmethod
-    def _verify_torch(eng, r, toks, d):
-        """Torch path (CPU tests): snapshot, verify forward, sample each row as Engine._take would, restore, then
-        re-run the accepted rows."""
-        import engine
+    def _verify_torch(eng, r, toks, d, rows):
+        """Torch path (CPU tests; every row is sampled on the host there, as _take samples plain steps): snapshot,
+        verify forward, Engine.take_rows, restore, then re-run the accepted rows."""
         import model
         m, s, n = eng.model, r.seq, len(toks)
         snap, at = eng._state(s), (s.pos, s.rpos, s.ple)
         pos3 = torch.arange(s.rpos, s.rpos + n).expand(3, n)
         lg, taps = m.forward(s, toks, pos3, logits='all', taps=True)
-        sampled = []
-        for i in range(n):
-            noise = engine.pos_noise(r.seed, len(r.ids) + len(r.out) + i, lg.shape[-1], lg.device) \
-                if r.temperature and r.temperature > 0 else None
-            sampled.append(int(model.OPS['sample'](lg[i].float(), r.temperature, r.top_p, r.top_k, noise)))
+        sampled, infos = eng.take_rows(r, lg, d, *rows)
         out = settle(d, sampled)
         for k in model.Seq.TENSORS:
             getattr(s, k).copy_(snap[k])
         s.pos, s.rpos, s.ple = at
         m.forward(s, toks[:len(out)], pos3[:, :len(out)])
-        return out, taps
+        return out, infos, taps
 
     def _plain(self, eng, reqs, looked):
         import model

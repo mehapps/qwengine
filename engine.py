@@ -486,13 +486,16 @@ class Engine:
         except torch.OutOfMemoryError as e:  # tokens may be out already and the state half-updated: no retry
             self._decode_oom(e)
 
-    def accept(self, r, toks):
-        """Feed verified tokens in order until r is done (speculative decoding's commit). -> tokens fed."""
+    def accept(self, r, toks, infos=None):
+        """Feed verified tokens in order until r is done (speculative decoding's commit; infos: take_rows'), advancing
+        r's grammar as _take does. -> tokens fed."""
         n = 0
         for t in toks:
             if r.done:
                 break
-            self._feed(r, t)
+            if r.cons is not None:
+                r.cons.accept(t)
+            self._feed(r, t, infos[n] if infos else None)
             n += 1
         return n
 
@@ -563,43 +566,85 @@ class Engine:
             if r.done:
                 continue
             try:
-                row = lg[i]
-                lp = torch.log_softmax(row, -1) if r.lp is not None else None
-                if r.min_p and r.temperature and r.temperature > 0:  # p >= min_p * p_max <=> l >= l_max + T ln(min_p)
-                    row = row.masked_fill(row < row.max() + r.temperature * math.log(r.min_p), float('-inf'))
-                noise = pos_noise(r.seed, len(r.ids) + len(r.out), len(row), row.device) \
-                    if r.temperature and r.temperature > 0 else None
-                t = int(model.OPS['sample'](row, r.temperature, r.top_p, r.top_k, noise))
-                info = None
-                if lp is not None:
-                    top = lp.topk(r.lp) if r.lp else None
-                    info = (lp[t].item(), list(zip(top.indices.tolist(), top.values.tolist())) if top else [])
+                t, info = self._pick(r, lg[i], len(r.out))
                 if r.cons is not None:
                     r.cons.accept(t)
                 self._feed(r, t, info)
             except Exception as e:
                 self._fail_one(r, e)
 
+    def _pick(self, r, row, n):
+        """Sample r's output token n from its processed + masked row -> (token, logprob info or None)."""
+        t, lp, top = self._draw(r, row, n)
+        return self._info(r, [t], [lp], [top])[0]
+
+    def _draw(self, r, row, n):
+        """_pick on the device, no host sync -> (token [1], log-softmax row or None, top-k or None)."""
+        lp = torch.log_softmax(row, -1) if r.lp is not None else None
+        if r.min_p and r.temperature and r.temperature > 0:  # p >= min_p * p_max <=> l >= l_max + T ln(min_p)
+            row = row.masked_fill(row < row.max() + r.temperature * math.log(r.min_p), float('-inf'))
+        noise = pos_noise(r.seed, len(r.ids) + n, len(row), row.device) \
+            if r.temperature and r.temperature > 0 else None
+        t = model.OPS['sample'](row, r.temperature, r.top_p, r.top_k, noise).view(1)
+        return t, lp, lp.topk(r.lp) if lp is not None and r.lp else None
+
+    @staticmethod
+    def _info(r, ts, lps, tops):
+        """_draw's results of several rows -> [(token, info)] with one host read."""
+        ts = torch.cat(ts)
+        if r.lp is None:
+            return [(t, None) for t in ts.tolist()]
+        parts = [ts.double(), torch.stack(lps).gather(1, ts[:, None])[:, 0].double()]
+        if r.lp:
+            parts += [torch.stack([x.indices for x in tops]).double().view(-1),
+                      torch.stack([x.values for x in tops]).double().view(-1)]
+        h, n = torch.cat(parts).tolist(), len(ts)
+        out = []
+        for j in range(n):
+            top = []
+            if r.lp:
+                i0, v0 = 2 * n + j * r.lp, 2 * n + n * r.lp + j * r.lp
+                top = [(int(i), v) for i, v in zip(h[i0:i0 + r.lp], h[v0:v0 + r.lp])]
+            out.append((int(h[j]), (h[n + j], top)))
+        return out
+
+    def take_rows(self, r, lg, d, rows=None, bits=None):
+        """Speculative verify rows on the host: lg [len(d) + 1, V] raw logits of anchor + drafts d; row j sampled
+        exactly as _take would after r had emitted d[:j] (penalty counts and min_tokens over r.out + d[:j], the grammar state
+        walk() recorded in rows / bits, logprobs, min_p, the noise of that position). -> (tokens, infos); a DEAD row's
+        token is -1 (never emitted: r is done before it)."""
+        lg = lg.float()
+        for j in range(len(d) + 1):
+            self._process(r, lg[j], r.out + d[:j])
+        if r.cons is not None:
+            grammar.mask_spec(lg, r.cons, rows, bits)
+        live = [j for j in range(len(d) + 1) if rows is None or rows[j] != grammar.DEAD]  # (DEAD rows: only the last)
+        got = self._info(r, *zip(*[self._draw(r, lg[j], len(r.out) + j) for j in live]))
+        got += [(-1, None)] * (len(d) + 1 - len(live))
+        return [t for t, _ in got], [i for _, i in got]
+
     def _fail_one(self, r, e):
         import traceback
         traceback.print_exc()
         r.err, r.done = e, True
 
-    def _process(self, r, row):
+    def _process(self, r, row, out=None):
         """logit_bias, repetition penalty (divide positive / multiply negative logits of tokens already out), then
         presence / frequency penalties (minus pres * [count > 0] + freq * count over the output): the order of
-        kernels/sample.process. Stop tokens held off until min_tokens. In place on row [VOCAB]."""
+        kernels/sample.process. Stop tokens held off until min_tokens. In place on row [VOCAB]. out: the output so far
+        (default r.out)."""
+        out = r.out if out is None else out
         if r.bias is not None:
             row.index_add_(0, r.bias[0].to(row.device), r.bias[1].to(row.device))
-        if r.pen is not None and r.out:
-            cnt = torch.bincount(torch.tensor(r.out, device=row.device), minlength=len(row)).float()
+        if r.pen is not None and out:
+            cnt = torch.bincount(torch.tensor(out, device=row.device), minlength=len(row)).float()
             pres, freq, rep = r.pen
             seen = cnt > 0
             if rep != 1:
                 row.copy_(torch.where(seen, torch.where(row > 0, row / rep, row * rep), row))
             if pres or freq:
                 row.sub_(freq * cnt + pres * seen)
-        if len(r.out) < r.min_tokens:
+        if len(out) < r.min_tokens:
             row[r.ban] = float('-inf')
 
     def tok_entry(self, t, lp):

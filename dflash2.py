@@ -120,7 +120,8 @@ class DFlash2:
             self.gb = SimpleNamespace(k=st.k, v=st.v, pos=st.pos, x0row=z(1, H), p0=z((), dt=torch.long),
                                       x0=z((), dt=torch.long), temp=z(()) + 1, seed=z((), dt=torch.long),
                                       step=z((), dt=torch.long), ids=z(BLOCK - 1, dt=torch.long), q=z(BLOCK - 1, K),
-                                      conf=z(BLOCK - 1), cand=z(BLOCK - 1, K, dt=torch.long))
+                                      conf=z(BLOCK - 1), cand=z(BLOCK - 1, K, dt=torch.long),
+                                      G=z(BLOCK - 1, len(embed)))  # host-sampled requests' noise rows (7 MB)
 
     def rows(self, ids):
         return self.embed[ids.cpu() if self.embed.device.type == 'cpu' else ids].to(self.dev, torch.float32)
@@ -215,17 +216,19 @@ class DFlash2:
     def draft(self, st, x0, k=BLOCK - 1, temperature=0.0, gen=None, noise=None):
         """k <= 7 drafts after anchor x0 at position st.n: the greedy walk, or draws at the temperature. noise: the
         target sampler's own Gumbel noise, so a draft agrees with the target's sample whenever the two distributions do
-        (spec.Runner): (seed, step0) = spec.gumbel(seed, step0 + j, ids) for draft row j, or a callable noise(j [k, 1],
-        ids [k, 16]); None: drawn from gen. On CUDA with a (seed, step0) or greedy request the round is one CUDA graph
-        (_graph_draft). The walk runs on the device with one host read at the end."""
+        (spec.Runner): (seed, step0) = spec.gumbel(seed, step0 + j, ids) for draft row j, or a callable noise(k) ->
+        Gumbel rows [k, V] on the device (the host sampler's); None: drawn from gen. On CUDA the round is one CUDA graph
+        (_graph_draft) unless sampled from gen. The walk runs on the device with one host read at the end."""
         assert 0 < k < BLOCK
-        if self.graph and temperature <= 0 or self.graph and isinstance(noise, tuple):
+        if temperature > 0 and callable(noise):
+            noise = noise(k)
+        if self.graph and (temperature <= 0 or noise is not None):
             return self._graph_draft(st, x0, k, temperature, noise)
         cand, S = self.lattice(self.backbone(st, x0)[1:1 + k], x0)
         G = None
         if temperature > 0 and noise is not None:
             j = torch.arange(k, device=cand.device)[:, None]
-            G = noise(j, cand) if callable(noise) else _gumbel(noise[0], noise[1] + j, cand)
+            G = noise[:k].gather(1, cand) if torch.is_tensor(noise) else _gumbel(noise[0], noise[1] + j, cand)
         ids, q, conf = self._walk(cand, S, k, temperature, G, gen)
         out = torch.cat((ids.double(), conf.double())).tolist()  # the one host read
         return Draft([int(t) for t in out[:k]], cand.cpu(), q.cpu(), out[k:])
@@ -252,10 +255,11 @@ class DFlash2:
 
     # ---------------------------------------------------------------- CUDA graph of a drafter round
     def _graph_draft(self, st, x0, k, temperature, noise):
-        """draft() as one CUDA graph replay (greedy, or sampled with (seed, step0) noise): the request's context ring
-        is copied into static buffers (~10 MiB), the anchor's embedding row and the scalars filled, then all 7 rows are
-        drafted and the first k returned (row j never depends on later rows, so the first k equal a k-row draft)."""
-        sampled = temperature > 0
+        """draft() as one CUDA graph replay (greedy, or sampled with (seed, step0) noise or noise rows [k, V]): the
+        request's context ring is copied into static buffers (~10 MiB), the anchor's embedding row and the scalars
+        filled, then all 7 rows are drafted and the first k returned (row j never depends on later rows, or on their
+        noise, so the first k equal a k-row draft)."""
+        sampled = temperature > 0 and ('host' if torch.is_tensor(noise) else True)
         if sampled not in self.graphs:
             self.graphs[sampled] = self._capture(sampled)
         g = self.graphs[sampled]
@@ -265,7 +269,9 @@ class DFlash2:
         b.k.copy_(st.k), b.v.copy_(st.v), b.pos.copy_(st.pos)
         b.x0row.copy_(self.rows(torch.tensor([x0])))
         b.p0.fill_(st.n), b.x0.fill_(x0)
-        if sampled:
+        if sampled == 'host':
+            b.temp.fill_(temperature), b.G[:k].copy_(noise[:k])
+        elif sampled:
             b.temp.fill_(temperature), b.seed.fill_(noise[0] & 0x7FFFFFFFFFFFFFFF), b.step.fill_(noise[1])
         g.replay()
         out = torch.cat((b.ids.double(), b.conf.double())).tolist()  # the one host read
@@ -275,7 +281,8 @@ class DFlash2:
         cand, S = self.lattice(self.backbone(st, x0)[1:1 + k], x0)
         G = None
         if temperature > 0:
-            G = _gumbel(noise[0], noise[1] + torch.arange(k, device=cand.device)[:, None], cand)
+            G = noise[:k].gather(1, cand) if torch.is_tensor(noise) else \
+                _gumbel(noise[0], noise[1] + torch.arange(k, device=cand.device)[:, None], cand)
         ids, q, conf = self._walk(cand, S, k, temperature, G, None)
         out = torch.cat((ids.double(), conf.double())).tolist()
         return [int(t) for t in out[:k]], cand.cpu(), q.cpu(), out[k:]
@@ -284,7 +291,8 @@ class DFlash2:
         b, n = self.gb, BLOCK - 1
         h = self._backbone(b.k, b.v, b.pos, b.p0, b.x0row)[1:]
         cand, S = self.lattice(h, b.x0)
-        G = _gumbel(b.seed, b.step + torch.arange(n, device=self.dev)[:, None], cand) if sampled else None
+        G = b.G.gather(1, cand) if sampled == 'host' else \
+            _gumbel(b.seed, b.step + torch.arange(n, device=self.dev)[:, None], cand) if sampled else None
         ids, q, conf = self._walk(cand, S, n, b.temp if sampled else 0.0, G, None)
         b.ids.copy_(ids), b.q.copy_(q), b.conf.copy_(conf), b.cand.copy_(cand)
 

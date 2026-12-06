@@ -231,7 +231,9 @@ def test_extend_with_only_the_last_rows(setup):
 
 def test_graph_body_equals_eager_draft(setup):
     """The CUDA-graph round's body (_gbody: static buffers, every input a tensor, all 7 rows) drafts what the eager
-    draft() does, greedy and sampled with the target's noise (run here without the graph, on CPU)."""
+    draft() does, greedy and sampled with the target's noise (run here without the graph, on CPU); also with noise
+    given as full Gumbel rows (host-sampled requests: 'host' body, a tensor or a callable noise(k))."""
+    import spec
     from types import SimpleNamespace
     df = setup[0]
     g = torch.Generator().manual_seed(5)
@@ -242,10 +244,19 @@ def test_graph_body_equals_eager_draft(setup):
     df.gb = SimpleNamespace(k=st.k.clone(), v=st.v.clone(), pos=st.pos.clone(), x0row=df.rows(torch.tensor([x0])),
                             p0=torch.tensor(st.n), x0=torch.tensor(x0), temp=torch.tensor(0.8), seed=torch.tensor(seed),
                             step=torch.tensor(step0), ids=z(7, dt=torch.long), q=z(7, 16), conf=z(7),
-                            cand=z(7, 16, dt=torch.long))
+                            cand=z(7, 16, dt=torch.long), G=z(7, df.V))
+    rows = torch.stack([spec.gumbel(seed, step0 + j, torch.arange(df.V)) for j in range(7)])  # the same noise, [7, V]
+    df.gb.G.copy_(rows)
     for sampled, T in ((False, 0.0), (True, 0.8)):
         df._gbody(sampled)
         for k in (7, 3):
             d = df.draft(st, x0, k, T, noise=(seed, step0) if sampled else None)
             assert d.ids == df.gb.ids[:k].tolist() and torch.allclose(d.q.double(), df.gb.q[:k].double()), (sampled, k)
             assert torch.allclose(torch.tensor(d.conf, dtype=torch.float64), df.gb.conf[:k].double())
+            if sampled:  # noise rows: the same drafts as the (seed, step) hash, eager and in the 'host' body
+                for nz in (rows, lambda n: rows[:n]):
+                    h = df.draft(st, x0, k, T, noise=nz)
+                    assert h.ids == d.ids and torch.equal(h.q, d.q), k
+    ids = df.gb.ids.clone()
+    df._gbody('host')
+    assert torch.equal(df.gb.ids, ids)
