@@ -30,7 +30,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .common import e2m1, mma, silu, to_bf16
+from .common import PDL, e2m1, gdc_launch_dependents, gdc_wait, mma, silu, to_bf16
 
 E, H, NI = 256, 2048, 512
 _E = tl.constexpr(E)
@@ -90,6 +90,7 @@ def _w13_gemv(x_ptr, idx_ptr, w_ptr, s_ptr, g_ptr, act_ptr,
               BN: tl.constexpr, BK: tl.constexpr, H: tl.constexpr, NI: tl.constexpr):
     """Decode: one (token, slot) pair per program, no tensor cores; a pair's result never depends on the others."""
     p = tl.program_id(1)
+    gdc_wait()  # (the expert id comes from the router: no weight can be read before it)
     e = tl.load(idx_ptr + p).to(tl.int64)
     n = tl.program_id(0) * BN + tl.arange(0, BN)
     we = w_ptr + e * (2 * NI * H // 2)
@@ -104,6 +105,7 @@ def _w13_gemv(x_ptr, idx_ptr, w_ptr, s_ptr, g_ptr, act_ptr,
         ag += g0 * x0 + g1 * x1
         u0, u1 = _wpair(we, se, n + NI, k0, H // 2, H // 16, BK)
         au += u0 * x0 + u1 * x1
+    gdc_launch_dependents()
     a = silu(tl.sum(ag, 1) * tl.load(g_ptr + 2 * e)) * (tl.sum(au, 1) * tl.load(g_ptr + 2 * e + 1))
     tl.store(act_ptr + p * NI + n, to_bf16(a))
 
@@ -112,6 +114,7 @@ def _w13_gemv(x_ptr, idx_ptr, w_ptr, s_ptr, g_ptr, act_ptr,
 def _w2_gemv(act_ptr, idx_ptr, w_ptr, s_ptr, g_ptr, y_ptr,
              BN: tl.constexpr, BK: tl.constexpr, H: tl.constexpr, NI: tl.constexpr):
     p = tl.program_id(1)
+    gdc_wait()
     e = tl.load(idx_ptr + p).to(tl.int64)
     n = tl.program_id(0) * BN + tl.arange(0, BN)
     we = w_ptr + e * (H * NI // 2)
@@ -121,6 +124,7 @@ def _w2_gemv(act_ptr, idx_ptr, w_ptr, s_ptr, g_ptr, y_ptr,
     for k0 in range(0, NI, BK):
         w0, w1 = _wpair(we, se, n, k0, NI // 2, NI // 16, BK)
         acc += w0 * tl.load(ae + k0).to(tl.float32)[None, :] + w1 * tl.load(ae + k0 + 1).to(tl.float32)[None, :]
+    gdc_launch_dependents()
     tl.store(y_ptr + p.to(tl.int64) * H + n, tl.sum(acc, 1) * tl.load(g_ptr + e))
 
 
@@ -173,6 +177,8 @@ def _route_kernel(lg_ptr, idx_ptr, w_ptr, T, sl, BT: tl.constexpr):
     t = tl.program_id(0) * BT + tl.arange(0, BT)
     tm = t < T
     e = tl.arange(0, _E)
+    gdc_wait()
+    gdc_launch_dependents()
     v = tl.load(lg_ptr + t[:, None] * sl + e[None, :], mask=tm[:, None], other=0.)
     j = tl.arange(0, 8)
     val = tl.zeros([BT, 8], tl.float32)
@@ -195,7 +201,7 @@ def route(lg):
     wts = torch.empty(T, 8, device=lg.device)
     # one row per warp: 1.5 vs 4.3 us at T = 1 (BT 16, 4 warps), same bits on sm_120; a row never sees the others
     assert lg.stride(1) == 1  # (rows may be strided: a column view of a fused router GEMM)
-    _route_kernel[(T,)](lg, idx, wts, T, lg.stride(0), BT=1, num_warps=1)
+    _route_kernel[(T,)](lg, idx, wts, T, lg.stride(0), BT=1, num_warps=1, launch_pdl=PDL)
     return idx, wts
 
 
@@ -222,8 +228,9 @@ def pairs(x, idx, W):
     y = torch.empty(P, H, dtype=torch.float32, device=x.device)
     i = idx.reshape(-1).int()
     _w13_gemv[(NI // BN13, P)](x.contiguous(), i, W['w13'], W['s13'], W['g13'], act, BN=BN13, BK=BK13, H=H, NI=NI,
-                               num_warps=nw13)
-    _w2_gemv[(H // BN2, P)](act, i, W['w2'], W['s2'], W['g2'], y, BN=BN2, BK=BK2, H=H, NI=NI, num_warps=nw2)
+                               num_warps=nw13, launch_pdl=PDL)
+    _w2_gemv[(H // BN2, P)](act, i, W['w2'], W['s2'], W['g2'], y, BN=BN2, BK=BK2, H=H, NI=NI, num_warps=nw2,
+                            launch_pdl=PDL)
     return y
 
 

@@ -15,7 +15,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .common import cvt, mma
+from .common import PDL, cvt, gdc_launch_dependents, gdc_wait, mma, prefetch_l2
 
 E4M3_MAX = 448.0
 
@@ -42,11 +42,14 @@ def _gemm_kernel(x_ptr, w_ptr, s_ptr, y_ptr, T, N, K, sx, sw, sy, HAS_S: tl.cons
     xp = x_ptr + (t if BT <= 64 else tl.minimum(t, T - 1))[:, None] * sx + k[None, :]
     wp = w_ptr + tl.minimum(n, N - 1)[None, :] * sw + k[:, None]
     acc = tl.zeros([BT, BN], tl.float32)
+    prefetch_l2(w_ptr + tl.minimum(n, N - 1) * sw, K, 256)  # (decode chain A/B: 256 B > 128, 512, 1024)
+    gdc_wait()
     for _ in range(0, K, BK):  # K % BK == 0 (asserted by the caller)
         xv = tl.load(xp, mask=tm[:, None], other=0.) if BT <= 64 else tl.load(xp)
         acc = mma(xv, tl.load(wp).to(tl.bfloat16), acc)
         xp += BK
         wp += BK
+    gdc_launch_dependents()
     if HAS_S:
         acc = acc * tl.load(s_ptr + n, mask=nm, other=0.)[None, :]
     tl.store(y_ptr + t[:, None] * sy + n[None, :], cvt(acc, y_ptr.dtype.element_ty), mask=tm[:, None] & nm[None, :])
@@ -63,10 +66,13 @@ def _gemv_kernel(x_ptr, w_ptr, s_ptr, y_ptr, T, N, K, sx, sw, sy, HAS_S: tl.cons
     xp = x_ptr + tl.minimum(t, T - 1)[:, None, None] * sx + k[None, None, :]
     wp = w_ptr + tl.minimum(n, N - 1)[None, :, None] * sw + k[None, None, :]
     acc = tl.zeros([BT, BN, BK], tl.float32)
+    prefetch_l2(w_ptr + tl.minimum(n, N - 1) * sw, K, 256)
+    gdc_wait()
     for _ in range(0, K, BK):
         acc += tl.load(xp).to(tl.float32) * tl.load(wp).to(tl.float32)
         xp += BK
         wp += BK
+    gdc_launch_dependents()
     y = tl.sum(acc, 2)
     tm, nm = t < T, n < N
     if HAS_S:
@@ -97,7 +103,7 @@ def gemm(x, q, s=None, out=None, tile=None):
     assert K % BK == 0 and x.stride(1) == 1 and q.stride(1) == 1 and out.stride(1) == 1
     (_gemv_kernel if BN < 16 else _gemm_kernel)[(triton.cdiv(N, BN), triton.cdiv(T, BT))](
         x, q, s if s is not None else q, out, T, N, K, x.stride(0), q.stride(0), out.stride(0), HAS_S=s is not None,
-        BT=BT, BN=BN, BK=BK, num_warps=nw, num_stages=st[0] if st else 3)
+        BT=BT, BN=BN, BK=BK, num_warps=nw, num_stages=st[0] if st else 3, launch_pdl=PDL)
     return out
 
 

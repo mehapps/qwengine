@@ -45,7 +45,7 @@ import triton.language as tl
 
 import kvpool
 import ref
-from .common import _I, mma, rne, sigmoid, to_bf16, to_e4m3
+from .common import PDL, _I, gdc_launch_dependents, gdc_wait, mma, rne, sigmoid, to_bf16, to_e4m3
 
 NH, NKV, HD, ROT, IH, ID = 16, 2, 256, 64, 4, 128
 TOPK = 512  # groups (2,048 tokens)
@@ -114,6 +114,8 @@ def _write_kernel(k_ptr, v_ptr, ik_ptr, sx, sik, cos_ptr, sin_ptr, kw_ptr, ikw_p
                   IKB: tl.constexpr, TAIL: tl.constexpr):
     b, t = tl.program_id(0) // n, tl.program_id(0) % n
     r = b * n + t
+    gdc_wait()
+    gdc_launch_dependents()
     P0 = tl.load(p0_ptr + b)
     pos = P0 + t
     page = tl.load(tbl_ptr + b * tw + pos // 256)
@@ -176,7 +178,7 @@ def write(k, v, ik, cos, sin, W, pool, layer, tbl, P0, itail, irope, slots, irop
                             W['k_norm'], W['ik_norm'], pool['k'], pool['ks'], pool['v'], pool['vs'], pool['ik'],
                             pool.get('iks', pool['ik']), layer, tbl, tbl.stride(0), P0, itail, itail.stride(0), irope,
                             irope.stride(0), slots, irope if irope_next is None else irope_next, n, **FMT,
-                            TAIL=irope_next is not None, num_warps=4)
+                            TAIL=irope_next is not None, num_warps=4, launch_pdl=PDL)
 
 
 @triton.jit
@@ -201,6 +203,8 @@ def _tail(it_ptr, its, ir_ptr, irs, slot, ik_ptr, sib, sit, cos_ptr, sin_ptr, P0
 def _tail_kernel(it_ptr, its, ir_ptr, irs, slots_ptr, ik_ptr, sib, sit, cos_ptr, sin_ptr, p0_ptr, cnt_ptr, n,
                  HAS_CNT: tl.constexpr):
     b = tl.program_id(0)
+    gdc_wait()
+    gdc_launch_dependents()
     cnt = n
     if HAS_CNT:
         cnt = tl.load(cnt_ptr + b)
@@ -216,7 +220,7 @@ def commit_tail(itail, irope, slots, ik, cos, sin, P0, counts=None):
     assert ik.stride(2) == 1 and ik.dtype == itail.dtype and itail.stride(1) == ID and irope.stride(1) == 64
     _tail_kernel[(B,)](itail, itail.stride(0), irope, irope.stride(0), slots, ik, ik.stride(0), ik.stride(1),
                        cos.contiguous(), sin.contiguous(), P0, slots if counts is None else counts, n,
-                       HAS_CNT=counts is not None, num_warps=1)
+                       HAS_CNT=counts is not None, num_warps=1, launch_pdl=PDL)
 
 
 @triton.jit
@@ -229,6 +233,7 @@ def _score_kernel(iq_ptr, si, cos_ptr, sin_ptr, qw_ptr, ikp_ptr, iks_ptr, layer,
     t = q0 + tl.program_id(1) * BQ + tl.arange(0, BQ)
     tm = t < n
     rows = b * n + tl.minimum(t, n - 1)
+    gdc_wait()
     done = (tl.load(p0_ptr + b) + t + 1) // 4
     g = tl.program_id(0) * BG + tl.arange(0, BG)
     gm = g < NG
@@ -240,6 +245,7 @@ def _score_kernel(iq_ptr, si, cos_ptr, sin_ptr, qw_ptr, ikp_ptr, iks_ptr, layer,
     for h in tl.static_range(_IH):
         q = _norm_rope(iq_ptr, qw_ptr, cos_ptr, sin_ptr, rows * si + h * _ID, rows, _ID)
         acc += tl.maximum(mma(to_bf16(q), k, tl.zeros([BQ, BG], tl.float32)), 0.)
+    gdc_launch_dependents()
     if IKB:
         score = acc * 0.08838834764831845
     else:
@@ -265,7 +271,7 @@ def select(iq, cos, sin, W, pool, layer, tbl, P0, n, ng=None):
         _score_kernel[(triton.cdiv(NG, BG), triton.cdiv(m, BQ), B)](
             iq, iq.stride(0), cos.contiguous(), sin.contiguous(), W['iq_norm'], pool['ik'],
             pool.get('iks', pool['ik']), layer, tbl, tbl.stride(0), P0, keys, keys.stride(0), n, NG, q0, BQ=BQ, BG=BG,
-            IKB=FMT['IKB'], num_warps=4)
+            IKB=FMT['IKB'], num_warps=4, launch_pdl=PDL)
         val, idx = keys.topk(min(TOPK, NG), -1)
         idx = torch.where(val >= 0, idx, 1 << 30).sort(-1).values  # ascending group order; invalid ones last
         part = torch.where(idx < (1 << 30), idx, -1).int()
@@ -324,6 +330,7 @@ def _attn_kernel(qg_ptr, qn_ptr, cos_ptr, sin_ptr, qw_ptr, kp, ks, vp, vs, layer
     qi = r // 8
     rm = (qi < BQ) & (t0 + qi < n)
     trow = b * n + tl.minimum(t0 + qi, n - 1)
+    gdc_wait()
     P0 = tl.load(p0_ptr + b)
     pos = P0 + tl.minimum(t0 + qi, n - 1)
     # q: rows of 256 dims inside the q_proj row ([16 heads x 512], row stride SQ, a multiple of 512): hrow is the
@@ -365,6 +372,7 @@ def _attn_kernel(qg_ptr, qn_ptr, cos_ptr, sin_ptr, qw_ptr, kp, ks, vp, vs, layer
             tok = tl.load(tbl_ptr + b * tw + pc // 256, mask=valid, other=0) * 256 + pc % 256
             ok = valid[None, :] & rm[:, None]
             acc, m_i, l_i = _block(q, acc, m_i, l_i, kp, ks, vp, vs, tok, ok, layer, j, KF, VF, GS)
+    gdc_launch_dependents()
     d = tl.arange(0, 256)
     if RV:  # V is stored rotated: un-rotate the (linear) accumulator
         acc = _fwht(acc, M, RV)
@@ -385,6 +393,8 @@ def _combine_kernel(qg_ptr, po_ptr, pm_ptr, o_ptr, SQ: tl.constexpr, NS: tl.cons
     """Merge the NS split partials of one (row, head) and apply the sigmoid gate."""
     rh = tl.program_id(0)  # row * 16 + head
     s = tl.arange(0, NS)
+    gdc_wait()
+    gdc_launch_dependents()
     m = tl.load(pm_ptr + (rh * NS + s) * 2)
     l = tl.load(pm_ptr + (rh * NS + s) * 2 + 1)
     mx = tl.max(m, 0)
@@ -422,9 +432,9 @@ def attention(qg, cos, sin, W, pool, layer, tbl, P0, n, sel=None, dense=False, s
         qn = kvpool.hadamard(ref.apply_rope(q, cos, sin), f['RK']).bfloat16().contiguous()
     _attn_kernel[(B * nqb, NKV, NS)](qg, qn, cos, sin, W['q_norm'], pool['k'], pool['ks'], pool['v'], pool['vs'], layer,
                                      tbl, tbl.stride(0), P0, selp, o, po, pm, n, nqb, SQ=qg.stride(0), DENSE=dense,
-                                     BQ=BQ, M=max(16, BQ * 8), NS=NS, **f, num_warps=8)
+                                     BQ=BQ, M=max(16, BQ * 8), NS=NS, **f, num_warps=8, launch_pdl=PDL)
     if NS > 1:
-        _combine_kernel[(rows * NH,)](qg, po, pm, o, SQ=qg.stride(0), NS=NS, num_warps=4)
+        _combine_kernel[(rows * NH,)](qg, po, pm, o, SQ=qg.stride(0), NS=NS, num_warps=4, launch_pdl=PDL)
     return o
 
 

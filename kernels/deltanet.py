@@ -36,7 +36,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .common import commit_hist, mma32, sigmoid, silu, to_bf16
+from .common import PDL, commit_hist, gdc_launch_dependents, gdc_wait, mma32, sigmoid, silu, to_bf16
 
 H, HK, DK, DV, CONV = 32, 16, 128, 128, 8192
 BT, BQ = 64, 32  # chunk length; query rows per output program
@@ -249,6 +249,7 @@ def _step_kernel(qkv_ptr, sq, a_ptr, b_ptr, sab, z_ptr, sz, cw_ptr, alog_ptr, dt
     each slice stores its unnormalized outputs and sums of squares (po); the head's last slice to finish (an atomic
     count per (sequence, head), reset by it) applies RMSNorm * w * sigmoid(z) to the whole head in fixed order."""
     bi, h, vb = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    gdc_wait()
     slot = tl.load(slots_ptr + bi).to(tl.int64)
     d = tl.arange(0, 128)
     dv = vb * (128 // NV) + tl.arange(0, 128 // NV)
@@ -272,6 +273,7 @@ def _step_kernel(qkv_ptr, sq, a_ptr, b_ptr, sab, z_ptr, sz, cw_ptr, alog_ptr, dt
             row = po_ptr + (r * 32 + h).to(tl.int64) * (128 + NV)
             tl.store(row + dv, o)
             tl.store(row + 128 + vb, tl.sum(o * o, 0))
+    gdc_launch_dependents()
     if write_state != 0:
         tl.store(sp, S)
     if NV > 1:
@@ -310,7 +312,8 @@ def step(qkv, a, b, z, W, state, conv, slots, counts=None, write_state=True, nv=
         counts = _cached(_COUNTS, (qkv.device, n), lambda: torch.full((128,), n, dtype=torch.int32, device=qkv.device))
     _step_kernel[(B, H, nv)](qkv, _rs(qkv), a, b, _sab(a, b), z, _rs(z), W['conv'].reshape(CONV, 4), W['A_log'],
                              W['dt_bias'], W['norm'], state, state.stride(0), conv, conv.stride(0), slots,
-                             counts, o, po, lock, n, int(write_state), NV=nv, num_warps=8 if nv == 1 else 4)
+                             counts, o, po, lock, n, int(write_state), NV=nv, num_warps=8 if nv == 1 else 4,
+                             launch_pdl=PDL)
     return o
 
 

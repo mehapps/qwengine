@@ -24,7 +24,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .common import cvt, mma, sigmoid, silu, to_bf16
+from .common import PDL, cvt, gdc_launch_dependents, gdc_wait, mma, prefetch_l2, sigmoid, silu, to_bf16
 
 D, R = 2048, 256
 NP = R + 4  # partial row: 256 bottleneck sums + 4 inject sums
@@ -47,6 +47,8 @@ def _down_kernel(x_ptr, y_ptr, inj_ptr, xo_ptr, nw_ptr, wd_ptr, sd_ptr, wi_ptr, 
     acc = tl.zeros([BT, BN], tl.float32)
     gi = tl.zeros([BT, 16], tl.float32)
     k_lo = (sk % KS) * (_D // KS)
+    prefetch_l2(wd_ptr + n * (4 * _D) + s * _D + k_lo, _D // KS, 256)
+    gdc_wait()
     for k0 in range(k_lo, k_lo + _D // KS, BK):
         col = s * _D + k0 + k
         xv = tl.load(x_ptr + tc[:, None] * (4 * _D) + col[None, :]).to(tl.float32)
@@ -64,6 +66,7 @@ def _down_kernel(x_ptr, y_ptr, inj_ptr, xo_ptr, nw_ptr, wd_ptr, sd_ptr, wi_ptr, 
             if nb == 0:
                 wi = tl.load(wi_ptr + j[:, None] * (4 * _D) + col[None, :], mask=(j < 4)[:, None], other=0.)
                 gi = mma(xw, tl.trans(wi.to(tl.bfloat16)), gi)
+    gdc_launch_dependents()
     acc = acc * tl.load(sd_ptr + n)[None, :]
     row = part_ptr + (sk * T + t[:, None]) * _NP
     tl.store(row + n[None, :], acc, mask=tm[:, None])
@@ -108,9 +111,11 @@ def _up_kernel(h_ptr, ss_ptr, x_ptr, nw_ptr, wu_ptr, su_ptr, a_ptr, sa, T, KS: t
     tc = tl.minimum(t, T - 1)
     r = tl.arange(0, _R)
     q = tl.arange(0, 4 * KS)
+    c = cb * BN + tl.arange(0, BN)
+    prefetch_l2(wu_ptr + tl.reshape(tl.arange(0, 4)[:, None] * _D + c[None, :], [4 * BN]) * _R, _R, 512)
+    gdc_wait()
     ssq = tl.load(ss_ptr + tc[:, None] * (4 * KS) + q[None, :])  # [BT, 4 * KS] (nb 0's copy)
     h = tl.load(h_ptr + tc[:, None] * _R + r[None, :])
-    c = cb * BN + tl.arange(0, BN)
     acc = tl.zeros([BT, BN], tl.float32)
     for s in tl.static_range(4):
         rstd = tl.rsqrt(tl.sum(tl.where(q[None, :] // KS == s, ssq, 0.), 1) / _D + 1e-6)
@@ -119,6 +124,7 @@ def _up_kernel(h_ptr, ss_ptr, x_ptr, nw_ptr, wu_ptr, su_ptr, a_ptr, sa, T, KS: t
         xv = tl.load(x_ptr + tc[:, None] * (4 * _D) + s * _D + c[None, :]).to(tl.float32)
         xn = xv * rstd[:, None] * (1.0 + tl.load(nw_ptr + s * _D + c).to(tl.float32))[None, :]
         acc += m * xn
+    gdc_launch_dependents()
     tl.store(a_ptr + t[:, None] * sa + c[None, :], to_bf16(acc / 4), mask=tm[:, None])
 
 
@@ -156,9 +162,9 @@ def mix(x, W, prev=None, x_out=None, a=None):
     _down_kernel[(R // BND, 4 * KS, nbt)](
         x, y.contiguous(), pinj.contiguous(), x_out, W['norm'], wd, sd, W['inject'] if inj is not None else wd, part,
         ss, h, inj if inj is not None else ss, lock, T, HAS_W=prev is not None, HAS_I=inj is not None, KS=KS, BT=BT,
-        BN=BND, BK=BK, num_warps=nw)
+        BN=BND, BK=BK, num_warps=nw, launch_pdl=PDL)
     _up_kernel[(D // BNU, nbt)](h, ss, x_out, W['norm'], wu, su, a, a.stride(0), T, KS=KS, BT=BT, BN=BNU,
-                                num_warps=nw)
+                                num_warps=nw, launch_pdl=PDL)
     return a, inj
 
 

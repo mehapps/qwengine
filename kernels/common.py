@@ -13,6 +13,36 @@ import triton.language as tl
 INTERP = os.environ.get('TRITON_INTERPRET') == '1'
 _I: tl.constexpr = tl.constexpr(INTERP)
 
+# Programmatic dependent launch: a kernel launched with launch_pdl=PDL may start while the previous kernel in the stream
+# is still running (decode graphs: ~700 small launches per token, so the launch gap and prologue overlap the previous
+# tail). Rule for every such kernel: each program calls gdc_wait() unconditionally, before its first load of anything
+# an earlier kernel writes (activations, states, slots, positions, routing) and before its first store or atomic; only
+# static data (weights, scales) may be read before it. gdc_launch_dependents() lets the next kernel launch early (it
+# still waits for this one to finish at its own gdc_wait). Both are no-ops without launch_pdl. QW_PDL=0 turns it off.
+PDL = os.environ.get('QW_PDL', '1') != '0' and not INTERP
+_PDL: tl.constexpr = tl.constexpr(PDL)
+if INTERP:  # (the interpreter has no griddepcontrol; it runs launches one at a time anyway)
+    @triton.jit
+    def gdc_wait():
+        pass
+
+    @triton.jit
+    def gdc_launch_dependents():
+        pass
+else:
+    from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait  # noqa: F401
+
+
+@triton.jit
+def prefetch_l2(rows, n, NB: tl.constexpr):
+    """Hint the first min(NB bytes, n elements) after each pointer in rows [R] into L2: a PDL kernel's static weights,
+    issued before gdc_wait so their DRAM latency overlaps the previous kernel's tail. No-op without PDL."""
+    if _PDL:
+        E: tl.constexpr = 1024 // rows.dtype.element_ty.primitive_bitwidth  # elements per 128-B line
+        p = rows[:, None] + tl.minimum(tl.arange(0, NB // 128) * E, n - 1)[None, :]
+        tl.inline_asm_elementwise('prefetch.global.L2 [$1];\n\tmov.u32 $0, 0;', '=r,l', [p], dtype=tl.int32,
+                                  is_pure=False, pack=1)
+
 
 @triton.jit
 def mma(a, b, acc):
@@ -101,6 +131,7 @@ def _hist_kernel(h_ptr, hs, r_ptr, rb, rt, slots_ptr, cnt_ptr, n, C, K: tl.const
     """Per (channel block, sequence): the K kept rows of hist ++ rows[:cnt], all loaded before any store."""
     b = tl.program_id(1)
     c = tl.program_id(0) * BC + tl.arange(0, BC)
+    gdc_wait()
     h = h_ptr + tl.load(slots_ptr + b).to(tl.int64) * hs
     cnt = n
     if HAS_CNT:
@@ -112,6 +143,7 @@ def _hist_kernel(h_ptr, hs, r_ptr, rb, rt, slots_ptr, cnt_ptr, n, C, K: tl.const
     x = tl.where(old[:, None], tl.load(h + src[:, None] * C + c[None, :], mask=old[:, None], other=0.),
                  tl.load(r_ptr + b.to(tl.int64) * rb + (src - K)[:, None].to(tl.int64) * rt + c[None, :],
                          mask=new[:, None], other=0.).to(h_ptr.dtype.element_ty))
+    gdc_launch_dependents()
     tl.store(h + i[:, None] * C + c[None, :], x, mask=(i < K)[:, None])
 
 
@@ -124,7 +156,7 @@ def commit_hist(hist, slots, rows, counts=None):
     BC = 512 if C % 512 == 0 else C
     _hist_kernel[(C // BC, B)](hist, hist.stride(0), rows, rows.stride(0), rows.stride(1), slots,
                                counts if counts is not None else slots, n, C, K=K, KP=triton.next_power_of_2(K),
-                               HAS_CNT=counts is not None, BC=BC, num_warps=4)
+                               HAS_CNT=counts is not None, BC=BC, num_warps=4, launch_pdl=PDL)
 
 
 @triton.jit
@@ -140,6 +172,8 @@ def _edit_kernel(y_ptr, b_ptr, s, D: tl.constexpr):
     """One row: y -= s * B (B^T y), B [D, 2] fp32."""
     y_row = y_ptr + tl.program_id(0).to(tl.int64) * D
     d = tl.arange(0, D)
+    gdc_wait()
+    gdc_launch_dependents()
     tl.store(y_row + d, cvt(_edit_row(tl.load(y_row + d).to(tl.float32), b_ptr, s, d), y_ptr.dtype.element_ty))
 
 
@@ -148,7 +182,7 @@ def edit(y, B, s):
     call (cuBLAS takes 3, and picks its kernels by T: rows would round differently with the batch size). -> y"""
     T, D = y.shape
     assert y.is_contiguous() and B.shape == (D, 2) and B.is_contiguous()
-    _edit_kernel[(T,)](y, B, float(s), D=D, num_warps=4)
+    _edit_kernel[(T,)](y, B, float(s), D=D, num_warps=4, launch_pdl=PDL)
     return y
 
 
@@ -156,6 +190,8 @@ def edit(y, B, s):
 def _silu_mul_kernel(gu_ptr, sg, o_ptr, N: tl.constexpr):
     t = tl.program_id(0).to(tl.int64)
     i = tl.arange(0, N)
+    gdc_wait()
+    gdc_launch_dependents()
     g = tl.load(gu_ptr + t * sg + i).to(tl.float32)
     u = tl.load(gu_ptr + t * sg + N + i).to(tl.float32)
     tl.store(o_ptr + t * N + i, cvt(silu(g) * u, o_ptr.dtype.element_ty))
@@ -166,7 +202,7 @@ def silu_mul(gu):
     T, N2 = gu.shape
     assert gu.stride(1) == 1
     o = torch.empty(T, N2 // 2, dtype=torch.bfloat16, device=gu.device)
-    _silu_mul_kernel[(T,)](gu, gu.stride(0), o, N=N2 // 2, num_warps=4)
+    _silu_mul_kernel[(T,)](gu, gu.stride(0), o, N=N2 // 2, num_warps=4, launch_pdl=PDL)
     return o
 
 
@@ -175,6 +211,8 @@ def _moe_out_kernel(y_ptr, w_ptr, sh_ptr, g_ptr, sg, eb_ptr, es, sb_ptr, ss, o_p
                     NK: tl.constexpr, EE: tl.constexpr, SE: tl.constexpr):
     t = tl.program_id(0).to(tl.int64)
     d = tl.arange(0, D)
+    gdc_wait()
+    gdc_launch_dependents()
     if NK == 1:
         r = tl.load(y_ptr + t * D + d)
     else:
@@ -201,7 +239,7 @@ def moe_out(y, wts, sh, gate, ee=None, se=None):
     o = torch.empty(T, D, device=sh.device)
     _moe_out_kernel[(T,)](y, y if wts is None else wts, sh, gate, gate.stride(0), ee[0] if ee else y,
                           float(ee[1]) if ee else 0., se[0] if se else y, float(se[1]) if se else 0., o, D=D, NK=NK,
-                          EE=ee is not None, SE=se is not None, num_warps=4)
+                          EE=ee is not None, SE=se is not None, num_warps=4, launch_pdl=PDL)
     return o
 
 

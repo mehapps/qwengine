@@ -24,6 +24,8 @@ import torch
 import triton
 import triton.language as tl
 
+from .common import PDL, gdc_launch_dependents, gdc_wait
+
 BV, PBV = 4096, 1024  # vocab per program: pick (fewer partials), process (fewer registers)
 
 
@@ -34,6 +36,8 @@ def _process_kernel(x_ptr, bias_ptr, cnt_ptr, seen_ptr, rep_ptr, freq_ptr, pres_
     v = tl.program_id(0) * BV + tl.arange(0, BV)
     vm = v < V
     off = r.to(tl.int64) * V + v
+    gdc_wait()
+    gdc_launch_dependents()
     x = tl.load(x_ptr + off, mask=vm, other=0.)
     if HAS_BIAS:
         x += tl.load(bias_ptr + off, mask=vm, other=0.)
@@ -56,7 +60,7 @@ def process(x, bias=None, counts=None, seen=None, rep=None, freq=None, pres=None
         x, bias if bias is not None else x, counts if pen else x, seen if pen else x, rep if pen else x,
         freq if pen else x, pres if pen else x, bits if bits is not None else x, V,
         bits.shape[1] if bits is not None else 0, HAS_BIAS=bias is not None, HAS_PEN=pen, HAS_MASK=bits is not None,
-        BV=PBV, num_warps=4)
+        BV=PBV, num_warps=4, launch_pdl=PDL)
     return x
 
 
@@ -76,6 +80,8 @@ def _pick_kernel(x_ptr, temp_ptr, thr_ptr, seed_ptr, step_ptr, val_ptr, idx_ptr,
     r, blk = tl.program_id(1), tl.program_id(0)
     v = blk * BV + tl.arange(0, BV)
     vm = v < V
+    gdc_wait()
+    gdc_launch_dependents()
     x = tl.load(x_ptr + r.to(tl.int64) * V + v, mask=vm, other=-float('inf'))
     temp = tl.load(temp_ptr + r)
     key = _fmix(tl.load(step_ptr + r).to(tl.uint32) * 0x9E3779B1 + _fmix(tl.load(seed_ptr + r).to(tl.uint32)))
@@ -100,6 +106,7 @@ def _final_kernel(val_ptr, idx_ptr, tok_ptr, NB, BNB: tl.constexpr):
     """Per row: the block winner with the largest value, the first block on ties (= the lowest index)."""
     r = tl.program_id(0)
     b = tl.arange(0, BNB)
+    gdc_wait()
     v = tl.load(val_ptr + r * NB + b, mask=b < NB, other=-float('inf'))
     first = tl.min(tl.where(v == tl.max(v, 0), b, BNB), 0)
     tl.store(tok_ptr + r, tl.load(idx_ptr + r * NB + first).to(tl.int64))
@@ -115,8 +122,8 @@ def sample(x, temp, top_p, top_k, min_p, seed, step, sort=True, minp=True, out=N
     if sort or minp:
         thr = _thresholds(x, temp, top_p, top_k, min_p, sort)
     _pick_kernel[(NB, B)](x, temp.float().contiguous(), thr if thr is not None else x, seed, step, val, idx, V, NB,
-                          HAS_THR=thr is not None, BV=BV, num_warps=4)
-    _final_kernel[(B,)](val, idx, tok, NB, BNB=triton.next_power_of_2(NB), num_warps=1)
+                          HAS_THR=thr is not None, BV=BV, num_warps=4, launch_pdl=PDL)
+    _final_kernel[(B,)](val, idx, tok, NB, BNB=triton.next_power_of_2(NB), num_warps=1, launch_pdl=PDL)
     return tok
 
 

@@ -38,6 +38,7 @@ import triton
 import triton.language as tl
 
 from .common import commit_hist, cvt, sigmoid, silu, to_bf16  # noqa: F401 (commit_hist is part of this API)
+from .common import PDL, gdc_launch_dependents, gdc_wait
 
 EOS = 248044
 D, C = 2048, 8192
@@ -148,6 +149,8 @@ def _gate_kernel(kp_ptr, v_ptr, x_ptr, y_ptr, inj_ptr, wk_ptr, wq_ptr, wc_ptr, g
     t, s = tl.program_id(0), tl.program_id(1)
     i = tl.arange(0, D)
     row = t * (4 * D) + s * D + i
+    gdc_wait()
+    gdc_launch_dependents()
     kp = tl.load(kp_ptr + row).to(tl.float32)
     key = kp * tl.rsqrt(tl.sum(kp * kp, 0) / D + 1e-6) * (1.0 + tl.load(wk_ptr + s * D + i).to(tl.float32))
     x = tl.load(x_ptr + row).to(tl.float32)
@@ -171,7 +174,7 @@ def gate(kp, v, x, wk, wq, wc, normed=None, prev=None):
     assert normed.is_contiguous() and x.is_contiguous()
     y, inj = (t.contiguous() for t in prev) if prev is not None else (x, x)
     _gate_kernel[(T, 4)](kp.contiguous(), v.contiguous(), x, y, inj, wk, wq, wc, gated, normed, D=D,
-                         HAS_W=prev is not None, num_warps=4)
+                         HAS_W=prev is not None, num_warps=4, launch_pdl=PDL)
     return gated, normed
 
 
@@ -182,6 +185,8 @@ def _conv_kernel(x_ptr, g_ptr, nrm_ptr, w_ptr, h_ptr, hs, slots_ptr, n, C: tl.co
     t = tl.program_id(0) * BT + tl.arange(0, BT)
     c = tl.program_id(1) * BC + tl.arange(0, BC)
     tm = t < n
+    gdc_wait()
+    gdc_launch_dependents()
     hist = h_ptr + tl.load(slots_ptr + b).to(tl.int64) * hs
     acc = tl.zeros([BT, BC], tl.float32)
     for j in tl.static_range(4):
@@ -202,7 +207,8 @@ def conv(x, gated, normed, w, hist, slots):
     BT, BC = 16, 256
     assert hist.stride(1) == C and hist.stride(2) == 1
     _conv_kernel[(triton.cdiv(n, BT), C // BC, B)](x, gated, normed, w.reshape(C, 4).contiguous(), hist,
-                                                   hist.stride(0), slots, n, C=C, BT=BT, BC=BC, num_warps=4)
+                                                   hist.stride(0), slots, n, C=C, BT=BT, BC=BC, num_warps=4,
+                                                   launch_pdl=PDL)
 
 
 def commit_ids(ple_ids, slots, ids, counts=None):
