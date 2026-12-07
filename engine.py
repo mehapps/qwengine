@@ -34,6 +34,7 @@ sample.py's counter-hash Gumbel noise. Either way a seeded request is reproducib
 import base64
 import hashlib
 import math
+import mmap
 import os
 import threading
 import time
@@ -83,6 +84,30 @@ def image_bytes(part):
         with urllib.request.urlopen(url, timeout=30) as r:
             return r.read(64 << 20)
     raise BadRequest('image url must be data: or http(s)')
+
+
+def drop_host_pages(ck, keep=('embed_tokens.weight', 'ple_embedding.ngram_embedding.')):
+    """Unmap and drop from the page cache ref.Checkpoint ck's mmapped pages of every tensor except `keep`'s (read on
+    the host per token: the token embedding, the PLE table). The rest went to the GPU at load, but its mapped pages (~18
+    GB) stay resident and the PLE table's pages are evicted first: each decode token then waits on ~16 random SSD reads
+    (~0.6 ms at B = 1). Only whole pages inside dropped tensors; a later read still works (it faults back in)."""
+    P = mmap.PAGESIZE
+    for path, mm in ck._maps.items():
+        kept = sorted((base + a, base + b) for n, (p, base, meta) in ck.loc.items()
+                      if p == path and any(x in n for x in keep) for a, b in [meta['data_offsets']])
+        drop, at = [], 0
+        for a, b in kept + [(len(mm), len(mm))]:  # the gaps between kept tensors, pages strictly inside them
+            lo, hi = -(-at // P) * P, a // P * P
+            if hi > lo:
+                drop.append((lo, hi - lo))
+            at = max(at, b)
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            for a, n in drop:
+                mm._mmap.madvise(mmap.MADV_DONTNEED, a, n)  # out of this process's page tables (pages stay cached)
+                os.posix_fadvise(fd, a, n, os.POSIX_FADV_DONTNEED)  # then out of the cache (unless mapped elsewhere)
+        finally:
+            os.close(fd)
 
 
 def pos_noise(seed, pos, V, dev):
@@ -173,6 +198,8 @@ class Engine:
         want = os.environ.get('QW_SPEC', '1' if self.dev.type == 'cuda' else '0') != '0'
         self.spec = spec.Runner(self) if want and os.path.exists(os.path.join(dflash2.PATH, 'model.safetensors')) \
             else None
+        if self.dev.type == 'cuda':  # (the torch path on CPU computes from the mapped weights)
+            drop_host_pages(self.model.ck)
         grammar.compiler(self.tok)       # build the xgrammar vocab once at startup
 
     # ------------------------------------------------------------------ prefix cache: park / restore / snapshots
