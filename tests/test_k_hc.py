@@ -63,3 +63,18 @@ def test_hc_real_layer():
         W = kernel_weights(g('hc_norm.weight'), g('input_mix_weight_down.weight'), g('input_mix_weight_up.weight'),
                            g('block_inject_weight.weight'))
         run_check(f'hc real layer {L}', cap[f'hc{L}'][0][100:105], W)
+
+
+def test_hc_moe_fold():
+    """prev = an unsummed moe_out (pairs, wts, sh, gate): the same bits as common.moe_out, then the mix."""
+    from kernels import common
+    torch.manual_seed(1)
+    W = kernel_weights(torch.randn(8192) * 0.1, torch.randn(256, 8192) * 0.02, torch.randn(8192, 256) * 0.05,
+                       torch.randn(4, 8192) * 0.02)
+    for T in (1, 3):
+        x, pairs, sh, lg = torch.randn(T, 8192), torch.randn(8 * T, 2048), torch.randn(T, 2048), torch.randn(T, 257)
+        wts, inj = torch.rand(T, 8), torch.rand(T, 4) * 2
+        xo1, xo2 = torch.empty_like(x), torch.empty_like(x)
+        a1, i1 = hc.mix(x, W, (common.moe_out(pairs, wts, sh, lg[:, 256]), inj), xo1)
+        a2, i2 = hc.mix(x, W, ((pairs, wts, sh, lg[:, 256]), inj), xo2)
+        assert torch.equal(a1, a2) and torch.equal(i1, i2) and torch.equal(xo1, xo2), T

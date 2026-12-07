@@ -128,3 +128,27 @@ def test_route_matches_torch_topk_softmax():
     lg = torch.zeros(1, 256)
     lg[0, [7, 3, 200]] = 1.0
     assert moe.route(lg)[0][0, :4].tolist() == [3, 7, 200, 0]  # ties: lower expert first
+
+
+def test_route_pairs_fused_routing_and_shared_pair():
+    """route_pairs == route then pairs, bit for bit (ties, -0 included); the shared expert as a 9th pair matches its
+    fp32 math within the bf16 act rounding, and routed outputs/weights don't change with it."""
+    gen = torch.Generator().manual_seed(1)
+    W = fake_experts(gen)
+    used = torch.arange(0, moe.E, 23)
+    T = 2
+    x = (torch.randn(T, 2048, generator=gen) * 0.5).bfloat16()
+    lg = torch.full((T, 257), -50.)  # strided view below, as model.py's fused router | shared gate GEMM
+    lg[:, used] = torch.randn(T, len(used), generator=gen).round()  # ties
+    lg[0, used[:3]] = -0.0
+    lg[1, used[:2]] = 0.0
+    idx, wts = moe.route(lg[:, :256])
+    y, w = moe.route_pairs(x, lg[:, :256], W)
+    assert torch.equal(w, wts) and torch.equal(y, moe.pairs(x, idx, W))
+    gq, gs = fp8.quant_w(torch.randn(1024, 2048, generator=gen) * 0.05)
+    dq, ds = fp8.quant_w(torch.randn(2048, 512, generator=gen) * 0.05)
+    y2, w2, sh = moe.route_pairs(x, lg[:, :256], W, (gq, gs, dq, ds))
+    assert torch.equal(y2, y) and torch.equal(w2, w)
+    g = gq.float() * gs[:, None]
+    act = (F.silu(x.float() @ g[:512].T) * (x.float() @ g[512:].T)).bfloat16().float()
+    assert rel(sh, act @ (dq.float() * ds[:, None]).T) < 1e-4  # (a few act elements may round the other way)

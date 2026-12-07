@@ -80,6 +80,12 @@ def exact():
             outs.append(o.view(1, -1))
             states.append((S.clone(), cv.clone()))
         want = torch.cat(outs)
+        S, cv, ok_f = S0.clone(), cv0.clone(), True  # step(hist=True) == step + commit_hist (decode and commit)
+        for t in range(16):
+            o = deltanet.step(r3(qkv[t:t + 1], 1), r3(ab[t:t + 1, :32], 1), r3(ab[t:t + 1, 32:], 1),
+                              r3(z[t:t + 1], 1), W, S, cv, sl, nv=nv, hist=True)
+            ok_f &= torch.equal(o.view(1, -1), want[t:t + 1]) and torch.equal(S, states[t][0]) and \
+                torch.equal(cv, states[t][1])
         ok = ok_c = True
         for n in range(2, 17):
             S, cv = S0.clone(), cv0.clone()
@@ -90,8 +96,13 @@ def exact():
             deltanet.step(r3(qkv[:n], n), r3(ab[:n, :32], n), r3(ab[:n, 32:], n), r3(z[:n], n), W, S, cv, sl, a, nv=nv)
             common.commit_hist(cv, sl, r3(qkv[:n], n), a)
             ok_c &= torch.equal(S, states[n - 2][0]) and torch.equal(cv, states[n - 2][1])
+            S, cv = S0.clone(), cv0.clone()
+            deltanet.step(r3(qkv[:n], n), r3(ab[:n, :32], n), r3(ab[:n, 32:], n), r3(z[:n], n), W, S, cv, sl, a, nv=nv,
+                          hist=True)
+            ok_f &= torch.equal(S, states[n - 2][0]) and torch.equal(cv, states[n - 2][1])
         check(f'deltanet.step NV={nv}: verify n = 2..16 == plain steps', ok)
         check(f'deltanet.step NV={nv}: commit(counts) == plain steps (state, conv history)', ok_c)
+        check(f'deltanet.step NV={nv}: hist=True == step + commit_hist (decode, commit)', ok_f)
         if nv == 1:
             base = want
         else:
@@ -153,7 +164,7 @@ def exact():
         itail.index_copy_(0, sl, torch.where((q >= P0[:, None])[:, :, None], new_rows.to(itail.dtype), old_rows))
         i = (start - P0).clamp(0, n - 1)
         cs = torch.stack([cos[torch.arange(B, device=d), i], sin[torch.arange(B, device=d), i]], 1)
-        irope.index_copy_(0, sl, torch.where((start >= P0)[:, None, None], cs.to(irope.dtype), irope[sl]))
+        irope.index_copy_(0, sl, torch.where(((start >= P0) & (start < P0 + cnt))[:, None, None], cs.to(irope.dtype), irope[sl]))
     ok = True
     for B, n in ((1, 1), (3, 1), (1, 5), (1, 16)):
         for p0 in range(8):

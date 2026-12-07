@@ -78,8 +78,8 @@ def kernel_ple(W, table, x, ids, cuts, consts3):
         chunk, xc = ids[a:z][None], x[a:z].clone()
         rows = ple.ngram(chunk, st, slots, mult, sizes, offsets)
         emb = ple.fetch(table, rows).float() * table.scale
-        kp = (emb @ W['ple.key_proj.weight'].T).bfloat16()
-        v = (emb @ W['ple.value_proj.weight'].T).bfloat16()
+        kv = (emb @ torch.cat([W['ple.key_proj.weight'], W['ple.value_proj.weight']]).T).bfloat16()
+        kp, v = kv[:, :8192], kv[:, 8192:]  # (column views of one key | value GEMM, as model.py passes them)
         # every other chunk arrives with a pending hyper-connection write-back (y, inj) that gate settles in place
         y, inj = torch.randn(len(xc), 2048), torch.rand(len(xc), 4) + .5
         prev = (y, inj) if len(out) % 2 else None

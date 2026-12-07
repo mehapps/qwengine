@@ -151,3 +151,27 @@ def test_fused_ab_views_match_contiguous():
                      torch.tensor([1], dtype=torch.int32))
         outs.append((o, o2, o3, state[1].clone()))
     assert all(torch.equal(x, y) for x, y in zip(*outs))
+
+
+def test_step_hist_fused():
+    """step(hist=True) == step + common.commit_hist, bit for bit (decode and commit counts; NV 1 and 4)."""
+    gen = torch.Generator().manual_seed(4)
+    n = 3
+    W, qkv, a, b, z, S0, hist = random_case(2 * n, gen)
+    slots, counts = torch.tensor([2, 0], dtype=torch.int32), torch.tensor([2, n], dtype=torch.int32)
+    seq = lambda x: x.view(2, n, *x.shape[1:])  # noqa: E731
+    state, conv = pools(S0, hist)
+    state[0], conv[0] = S0.flip(0), hist.flip(0)
+    for nv in (1, 4):
+        for cnt in (None, counts):
+            runs = []
+            for fused in (False, True):
+                st, cv = state.clone(), conv.clone()
+                for t in range(n) if cnt is None else (None,):
+                    sl = (lambda x: seq(x)[:, t:t + 1]) if cnt is None else seq  # noqa: E731
+                    o = dn.step(sl(qkv), sl(a), sl(b), sl(z), W, st, cv, slots, counts=cnt, nv=nv, hist=fused)
+                    if not fused:
+                        common.commit_hist(cv, slots, sl(qkv), cnt)
+                runs.append((o[0, :2], o[1], st, cv))  # (rows past a sequence's count aren't written)
+            assert all(torch.equal(x, y) for x, y in zip(*runs))
+            assert not torch.equal(runs[1][3], conv)  # (the history moved)

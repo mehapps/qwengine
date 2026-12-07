@@ -24,13 +24,14 @@ API
     W = {'conv': [8192, 1, 4] or [8192, 4], 'A_log': [32], 'dt_bias': [32], 'norm': [128]}   (bf16 or fp32)
     o = prefill(qkv, a, b, z, W, state, conv, slot)    one sequence, qkv [T, 8192] ... -> o [T, 4096] bf16 (the
                                                        out_proj input); state[slot] and conv[slot] advanced by T
-    o = step(qkv, a, b, z, W, state, conv, slots, counts=None, write_state=True, nv=NV)
+    o = step(qkv, a, b, z, W, state, conv, slots, counts=None, write_state=True, nv=NV, hist=False)
                                                        qkv [B, n, 8192], a/b [B, n, 32], z [B, n, 4096], slots [B]
                                                        int32, counts [B] int32 (tokens per sequence, default n)
                                                        -> o [B, n, 4096] bf16; writes state[slots] if write_state.
-                                                       The conv history is NOT advanced: call
-                                                       common.commit_hist(conv, slots, qkv, counts) after a decode or
-                                                       commit step (not after a verify).
+                                                       hist=True (decode / commit, needs write_state) also advances
+                                                       the conv history, bit-identical to calling
+                                                       common.commit_hist(conv, slots, qkv, counts) after it (one
+                                                       launch less); otherwise it is NOT advanced.
 """
 import torch
 import triton
@@ -243,11 +244,42 @@ def _gated(o, rs, z_ptr, nw_ptr, o_ptr, r, sz, h, dv):
 
 
 @triton.jit
+def _hist_load(hist, qkv_ptr, sq, bi, n, cnt, c, on):  # on: 0 / 1
+    """The new conv history rows of channels c: the last 3 of (hist ++ the sequence's rows[:cnt]) (masked off: 0)."""
+    on = c < on * 8192  # (a tensor mask: the interpreter rejects a scalar one)
+    x0 = tl.load(tl.where(cnt < 3, hist + cnt * 8192, qkv_ptr + (bi * n + cnt - 3) * sq) + c, mask=on, other=0.)
+    x1 = tl.load(tl.where(cnt < 2, hist + (cnt + 1) * 8192, qkv_ptr + (bi * n + cnt - 2) * sq) + c, mask=on, other=0.)
+    x2 = tl.load(tl.where(cnt < 1, hist + (cnt + 2) * 8192, qkv_ptr + (bi * n + cnt - 1) * sq) + c, mask=on, other=0.)
+    return x0, x1, x2
+
+
+@triton.jit
+def _hist_store(hist, c, x0, x1, x2):
+    tl.store(hist + c, x0)
+    tl.store(hist + 8192 + c, x1)
+    tl.store(hist + 2 * 8192 + c, x2)
+
+
+@triton.jit
+def _norm_head(po_ptr, z_ptr, nw_ptr, o_ptr, sz, bi, n, cnt, h, d, NV: tl.constexpr):
+    """RMSNorm * w * sigmoid(z) of head h's rows from the NV slices' partial outputs, in fixed order."""
+    j = tl.arange(0, NV)
+    for t in range(0, cnt):
+        r = bi * n + t
+        row = po_ptr + (r * 32 + h).to(tl.int64) * (128 + NV)
+        rs = tl.rsqrt(tl.sum(tl.load(row + 128 + j, volatile=True), 0) / 128 + 1e-6)
+        _gated(tl.load(row + d, volatile=True), rs, z_ptr, nw_ptr, o_ptr, r, sz, h, d)
+
+
+@triton.jit
 def _step_kernel(qkv_ptr, sq, a_ptr, b_ptr, sab, z_ptr, sz, cw_ptr, alog_ptr, dtb_ptr, nw_ptr, st_ptr, ss, conv_ptr,
-                 cs, slots_ptr, cnt_ptr, o_ptr, po_ptr, lock_ptr, n, write_state, NV: tl.constexpr):
+                 cs, slots_ptr, cnt_ptr, o_ptr, po_ptr, lock_ptr, n, write_state, hist_on, NV: tl.constexpr):
     """Per (sequence, v-head, v slice of 128 / NV columns): the state slice stays in registers for the tokens. NV > 1:
     each slice stores its unnormalized outputs and sums of squares (po); the head's last slice to finish (an atomic
-    count per (sequence, head), reset by it) applies RMSNorm * w * sigmoid(z) to the whole head in fixed order."""
+    count per (sequence, head), reset by it) applies RMSNorm * w * sigmoid(z) to the whole head in fixed order.
+    hist_on: each program also advances the conv history of its own v channels (only it reads them); the q / k
+    channels of a k-head are read by both its v-heads' 2 * NV programs, so the count is per (sequence, k-head)
+    instead, and its last program advances those and normalizes both heads (the new rows are loaded up front)."""
     bi, h, vb = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     gdc_wait()
     slot = tl.load(slots_ptr + bi).to(tl.int64)
@@ -259,6 +291,9 @@ def _step_kernel(qkv_ptr, sq, a_ptr, b_ptr, sab, z_ptr, sz, cw_ptr, alog_ptr, dt
     # the token count always comes from memory: decode (n = 1), verify and commit run one binary (a constant trip
     # count compiles differently: plain decode would stop matching verify bit for bit)
     cnt = tl.load(cnt_ptr + bi)
+    hv0, hv1, hv2 = _hist_load(hist, qkv_ptr, sq, bi, n, cnt, 4096 + h * 128 + dv, hist_on)
+    hq0, hq1, hq2 = _hist_load(hist, qkv_ptr, sq, bi, n, cnt, (h // 2) * 128 + d, hist_on)
+    hk0, hk1, hk2 = _hist_load(hist, qkv_ptr, sq, bi, n, cnt, 2048 + (h // 2) * 128 + d, hist_on)
     for t in range(0, cnt):
         q = _conv1(qkv_ptr, sq, hist, cw_ptr, bi, n, t, (h // 2) * 128 + d)
         k = _conv1(qkv_ptr, sq, hist, cw_ptr, bi, n, t, 2048 + (h // 2) * 128 + d)
@@ -276,15 +311,21 @@ def _step_kernel(qkv_ptr, sq, a_ptr, b_ptr, sab, z_ptr, sz, cw_ptr, alog_ptr, dt
     gdc_launch_dependents()
     if write_state != 0:
         tl.store(sp, S)
-    if NV > 1:
-        tl.debug_barrier()  # every thread's partial stores precede the release below
+    # every thread's partial stores precede the release below, its history reads (the loop) the history stores
+    tl.debug_barrier()
+    if hist_on != 0:
+        _hist_store(hist, 4096 + h * 128 + dv, hv0, hv1, hv2)
+        lk = lock_ptr + 128 * 32 + bi * 16 + h // 2
+        if tl.atomic_add(lk, 1, sem='acq_rel', scope='gpu') == 2 * NV - 1:
+            _hist_store(hist, (h // 2) * 128 + d, hq0, hq1, hq2)
+            _hist_store(hist, 2048 + (h // 2) * 128 + d, hk0, hk1, hk2)
+            if NV > 1:
+                _norm_head(po_ptr, z_ptr, nw_ptr, o_ptr, sz, bi, n, cnt, h // 2 * 2, d, NV)
+                _norm_head(po_ptr, z_ptr, nw_ptr, o_ptr, sz, bi, n, cnt, h // 2 * 2 + 1, d, NV)
+            tl.store(lk, 0)
+    elif NV > 1:
         if tl.atomic_add(lock_ptr + bi * 32 + h, 1, sem='acq_rel', scope='gpu') == NV - 1:
-            j = tl.arange(0, NV)
-            for t in range(0, cnt):
-                r = bi * n + t
-                row = po_ptr + (r * 32 + h).to(tl.int64) * (128 + NV)
-                rs = tl.rsqrt(tl.sum(tl.load(row + 128 + j, volatile=True), 0) / 128 + 1e-6)
-                _gated(tl.load(row + d, volatile=True), rs, z_ptr, nw_ptr, o_ptr, r, sz, h, d)
+            _norm_head(po_ptr, z_ptr, nw_ptr, o_ptr, sz, bi, n, cnt, h, d, NV)
             tl.store(lock_ptr + bi * 32 + h, 0)
 
 
@@ -300,19 +341,20 @@ def _cached(cache, key, make):
     return t
 
 
-def step(qkv, a, b, z, W, state, conv, slots, counts=None, write_state=True, nv=None):
+def step(qkv, a, b, z, W, state, conv, slots, counts=None, write_state=True, nv=None, hist=False):
     B, n = qkv.shape[:2]
     nv = nv or NV
     assert conv.stride(1) == CONV and state.stride(1) == 128 * 128
     o = torch.empty(B, n, H * DV, dtype=torch.bfloat16, device=qkv.device)
     po = torch.empty(B * n * H, DV + nv, device=qkv.device) if nv > 1 else o
-    assert B <= 128
-    lock = _cached(_LOCKS, qkv.device, lambda: torch.zeros(128 * H, dtype=torch.int32, device=qkv.device))  # (left 0)
+    assert B <= 128 and (write_state or not hist)
+    # (left 0) per (sequence, head) for the output norm, then per (sequence, k-head) for the history
+    lock = _cached(_LOCKS, qkv.device, lambda: torch.zeros(128 * (H + HK), dtype=torch.int32, device=qkv.device))
     if counts is None:
         counts = _cached(_COUNTS, (qkv.device, n), lambda: torch.full((128,), n, dtype=torch.int32, device=qkv.device))
     _step_kernel[(B, H, nv)](qkv, _rs(qkv), a, b, _sab(a, b), z, _rs(z), W['conv'].reshape(CONV, 4), W['A_log'],
                              W['dt_bias'], W['norm'], state, state.stride(0), conv, conv.stride(0), slots,
-                             counts, o, po, lock, n, int(write_state), NV=nv, num_warps=8 if nv == 1 else 4,
+                             counts, o, po, lock, n, int(write_state), int(hist), NV=nv, num_warps=8 if nv == 1 else 4,
                              launch_pdl=PDL)
     return o
 
@@ -333,4 +375,4 @@ def compile_cases():
                                                      cw_ptr='*bf16', nw_ptr='*bf16', st_ptr='*fp32', ss='i64',
                                                      conv_ptr='*bf16', cs='i64', slots_ptr='*i32', cnt_ptr='*i32',
                                                      o_ptr='*bf16', po_ptr='*fp32', lock_ptr='*i32', n='i32',
-                                                     write_state='i32'), dict(NV=nv), 8 if nv == 1 else 4
+                                                     write_state='i32', hist_on='i32'), dict(NV=nv), 8 if nv == 1 else 4

@@ -23,6 +23,7 @@ import math
 import os
 from types import SimpleNamespace
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -457,11 +458,11 @@ def ngram_rows(ids, prev, mult, sizes, offsets):
         p2.append(a)
         p1.append(b)
         a, b = (EOS, EOS) if t == EOS else (b, t)
-    h2 = (torch.tensor(ids) * mult[0]) ^ (torch.tensor(p1) * mult[1])
-    h3 = h2 ^ (torch.tensor(p2) * mult[2])
-    rows = torch.cat([torch.remainder(h2[:, None], sizes[:8]) + offsets[:8],
-                      torch.remainder(h3[:, None], sizes[8:]) + offsets[8:]], 1)
-    return rows, (a, b)
+    m, z, o = mult.numpy(), sizes.numpy(), offsets.numpy()  # numpy: a decode step's row costs ~5 us, torch's ~35
+    h2 = np.array(ids, np.int64) * m[0] ^ np.array(p1, np.int64) * m[1]  # (int64 array products wrap, as torch's)
+    h3 = h2 ^ np.array(p2, np.int64) * m[2]
+    rows = np.concatenate([h2[:, None] % z[:8] + o[:8], h3[:, None] % z[8:] + o[8:]], 1)  # % == torch.remainder
+    return torch.from_numpy(rows), (a, b)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -532,8 +533,9 @@ class Model:
         if len(self.L) > 1:
             W = self.L[1]
             W['k/ple'] = {n: W[f'ple.{n}.weight'].to(bf) for n in ('norm_key', 'norm_query', 'norm_conv', 'conv1d')}
+            W['k/ple_kv'] = cat_rows(W.pop('ple.key_proj.weight'), W.pop('ple.value_proj.weight'))  # (BF16)
         self.ple_table = K.ple.Table(model_dir)
-        self.ple_s = [torch.full((n,), self.ple_table.scale, device=dev) for n in (HC * HID, HID)]
+        self.ple_s = torch.full((HC * HID + HID,), self.ple_table.scale, device=dev)  # (key | value rows)
         self.slot0 = torch.zeros(1, dtype=torch.int32, device=dev)
 
     # ------------------------------------------------------------------ host side
@@ -620,12 +622,17 @@ class Model:
     def _k_core(self, st, x, pe, cos, sin, last=True, out=None):
         """Kernel path: all layers + lm_head over the batch view st (B sequences of n tokens, rows sequence-major):
         slot pools dn / conv / pconv / itail / irope / irope_next [S, ...], slots [B] int32, P0 [B] int32 (first
-        position of each sequence's rows), tbl [B, pages] int64, decode (n = 1, static: scans st.ng groups; one: ones
-        [B] int32) or prefill (B = 1, host ints n and last). x [rows, 2048] fp32 embeddings, pe [rows, 2048] e4m3 PLE
-        bytes, cos / sin [rows, 64]. Each block's write-back into the residual is fused into the next mix (hc.mix
-        prev). last: logits of each sequence's last row only (prefill), else of every row. -> logits [B or rows, VOCAB]
-        fp32 (into out)."""
-        st.irope_next.copy_(st.irope)  # commit_tail writes the new tail's rope here (write() reads the old one)
+        position of each sequence's rows), tbl [., pages] int64 page tables (sequence b's: row slots[b]), decode
+        (n = 1, static: scans st.ng groups; one: ones [B] int32) or prefill (B = 1, host ints n and last). x [rows,
+        2048] fp32 embeddings, pe [rows, 2048] e4m3 PLE bytes, cos / sin [rows, 64]. Each block's write-back into the
+        residual is fused into the next mix (hc.mix prev). last: logits of each sequence's last row only (prefill),
+        else of every row. -> logits [B or rows, VOCAB] fp32 (into out)."""
+        # prefill: commit_tail writes the new tail's rope into irope_next (write() reads the old one). Decode (n = 1)
+        # writes irope in place (fused into write: a slot's tail rope is written at pos % 4 == 0 and read at
+        # pos % 4 == 3, never both in one step) and a verify not at all: no copies
+        tail_next = not st.decode or (st.n > 1 and not getattr(st, 'verify', False))
+        if tail_next:
+            st.irope_next.copy_(st.irope)
         x0, pend = x, None
         x = torch.empty(len(x0), HC * HID, device=x0.device)
         x.view(-1, HC, HID).copy_(x0[:, None])  # the 4 residual streams start as the embedding (one launch)
@@ -642,8 +649,11 @@ class Model:
             y = self._k_deltanet(W, st, i, a) if ref.is_linear(i) else self._k_qsa(W, st, i, a, cos, sin)
             a, inj, x = self._mix(W['k/mlp'], x, (y, inj))
             pend = (self._k_moe(W, i, a), inj)
-        st.irope.copy_(st.irope_next)
+        if tail_next:
+            st.irope.copy_(st.irope_next)
         if last and st.n > 1:
+            if isinstance(pend[0], tuple):  # (an unsummed moe_out: settle it before slicing rows)
+                pend = (self.K.common.moe_out(*pend[0]), pend[1])
             x, pend = x[st.n - 1::st.n], tuple(t[st.n - 1::st.n].contiguous() for t in pend)
         h = self._mix(self.final_k, x.contiguous(), pend)[0]
         return self._g(h, self.lm_head, out=out)
@@ -652,6 +662,12 @@ class Model:
         """x [T, in] bf16 @ lin.T through fp8.gemm -> [T, out] in dtype dt (or into out); s overrides lin's scale."""
         out = torch.empty(len(x), len(lin), dtype=dt, device=x.device) if out is None else out
         return self.K.fp8.gemm(x, lin.w if lin.q is None else lin.q, lin.s if s is None else s, out=out)
+
+    def _g2(self, x, la, lb, dt=torch.float32, out_b=None):
+        """(_g(x, la), _g(x, lb)) in one launch where fp8.gemm_pair can (decode rows; bit-identical)."""
+        o = [torch.empty(len(x), len(lin), dtype=dt, device=x.device) for lin in (la, lb)]
+        o[1] = o[1] if out_b is None else out_b
+        return self.K.fp8.gemm_pair(x, *((lin.w if lin.q is None else lin.q, lin.s, y) for lin, y in zip((la, lb), o)))
 
     def _edited(self, W, name, y):
         """edited() through common.edit (one launch, the same rounding at every batch size)."""
@@ -670,8 +686,8 @@ class Model:
         """kernels/ple.py: x += PLE (projections of the 16 rows, gate, dilated conv over the slot's history)."""
         P, bf, Wp = self.K.ple, torch.bfloat16, W['k/ple']
         e = pe.view(F8).to(bf)  # e4m3 -> bf16 is exact; the table's scalar scale goes on the GEMM outputs
-        kp = self._g(e, W['ple.key_proj.weight'], bf, self.ple_s[0])
-        v = self._g(e, W['ple.value_proj.weight'], bf, self.ple_s[1])
+        kv = self._g(e, W['k/ple_kv'], bf, self.ple_s)  # key | value in one GEMM (bit-identical: rows independent)
+        kp, v = kv[:, :HC * HID], kv[:, HC * HID:]
         verify = getattr(st, 'verify', False)  # Decoder.commit advances the history by the accepted rows (recorded)
         gated, normed = P.gate(kp, v, x, Wp['norm_key'], Wp['norm_query'], Wp['norm_conv'],
                                st.rec.pn[:len(x)] if verify else None, pend)
@@ -691,29 +707,29 @@ class Model:
         if st.decode:  # n = 1, or a speculative verify's n rows (state untouched; inputs recorded for commit)
             r = lambda t: t.view(st.B, st.n, -1)  # noqa: E731
             o = K.deltanet.step(r(qkv), r(ga), r(gb), r(z), W['k/dn'], S, cv, st.slots,
-                                write_state=not verify).view(len(x), -1)
-            if not verify:
-                K.common.commit_hist(cv, st.slots, r(qkv))
+                                write_state=not verify, hist=not verify).view(len(x), -1)  # (+ the conv history)
         else:
             o = K.deltanet.prefill(qkv, ga, gb, z, W['k/dn'], S, cv, 0)
         return self._edited(W, a + 'out_proj.weight', g(o, W[a + 'out_proj.weight']))
 
     def _k_qsa(self, W, st, layer, x, cos, sin):
-        """kernels/qsa.py: write K/V + finished indexer groups, select, attention; the tail advances into irope_next.
+        """kernels/qsa.py: write K/V + finished indexer groups, select, attention; the tail advances (see _k_core).
         Decode scans st.ng groups (a static bucket >= every row's finished groups; <= 512: no selection needed)."""
         a, g, bf, K, li = 'self_attn.', self._g, torch.bfloat16, self.K.qsa, layer // 4
-        p = g(x, W['k/qsa_in'], bf)  # q | k | v in one GEMM (FP8); the indexer's projection is BF16: its own
-        qg, kr, v = p[:, :8192], p[:, 8192:8704], p[:, 8704:]
         verify = getattr(st, 'verify', False)  # Decoder.commit advances the tail by the accepted rows (recorded)
-        iqk = g(x, W[a + 'indexer.index_qk_proj.weight'], bf, out=st.rec.iqk[li, :len(x)] if verify else None)
+        # q | k | v in one GEMM (FP8); the indexer's projection is BF16: its own matrix, in the same launch
+        p, iqk = self._g2(x, W['k/qsa_in'], W[a + 'indexer.index_qk_proj.weight'], bf,
+                          out_b=st.rec.iqk[li, :len(x)] if verify else None)
+        qg, kr, v = p[:, :8192], p[:, 8192:8704], p[:, 8704:]
         Wk, pool, it, B, n = W['k/qsa'], self.pool.t, st.itail[:, li], st.B, st.n
         fused = st.decode and n == 1 and not verify  # write() also commits the tail
         K.write(kr, v, iqk[:, 512:], cos, sin, Wk, pool, li, st.tbl, st.P0, it, st.irope, st.slots,
-                st.irope_next if fused else None)
+                st.irope if fused else None, trow=st.slots)  # (tbl rows by slot)
         ng = st.ng if st.decode else (st.last + 1) // GROUP
-        sel = K.select(iqk[:, :512], cos, sin, Wk, pool, li, st.tbl, st.P0, n, ng=ng) if ng > K.TOPK else None
+        sel = K.select(iqk[:, :512], cos, sin, Wk, pool, li, st.tbl, st.P0, n, ng=ng, trow=st.slots) \
+            if ng > K.TOPK else None
         o = K.attention(qg, cos, sin, Wk, pool, li, st.tbl, st.P0, n, sel=sel,
-                        dense=not st.decode and st.last <= K.DENSE_MAX)
+                        dense=not st.decode and st.last <= K.DENSE_MAX, trow=st.slots)
         if not verify and not fused:
             K.commit_tail(it, st.irope_next, st.slots, iqk.view(B, n, -1)[:, :, 512:], cos.view(B, n, -1),
                           sin.view(B, n, -1), st.P0)
@@ -721,16 +737,25 @@ class Model:
 
     def _k_moe(self, W, layer, x):
         """moe on the kernel path: router | shared expert gate in one GEMM, kernels/moe.py routed experts, the shared
-        expert (fp8.gemm), then edits, weights, gate and sum in one launch (common.moe_out)."""
+        expert (fp8.gemm), then edits, weights, gate and sum in one launch (common.moe_out). Decode past layer 0
+        (whose output goes to ple.gate) without edits: unsummed (pairs, wts, sh, gate), combined by the next hc.mix."""
         K, g, s = self.K, self._g, 'mlp.shared_expert.'
-        lg = g(x, W['k/router'])
-        idx, wts = K.moe.route(lg[:, :256])
-        if len(x) * 8 <= K.moe.DECODE:  # decode / verify: the per-pair outputs, combined by moe_out
-            y = K.moe.pairs(x, idx, self.E[layer].k)
+        gu, dn, sh, hg = W['k/shared_gu'], W[s + 'down_proj.weight'], [], None
+        if len(x) * 8 <= K.moe.DECODE:  # decode / verify: routing fused into the per-pair GEMVs, combined by moe_out
+            s9 = (gu.q, gu.s, dn.q, dn.s) if K.moe.SHARED9 and gu.q is not None else None  # shared expert as pair 9
+            if s9 is None:  # shared gate|up and router in one launch (bit-identical to two gemms)
+                hg, lg = self._g2(x, gu, W['k/router'])
+            else:
+                lg = g(x, W['k/router'])
+            y, wts, *sh = K.moe.route_pairs(x, lg[:, :256], self.E[layer].k, s9)
         else:
+            lg = g(x, W['k/router'])
+            idx, wts = K.moe.route(lg[:, :256])
             y, wts = K.moe.moe(x, idx, wts, self.E[layer].k), None
-        sh = g(K.common.silu_mul(g(x, W['k/shared_gu'])), W[s + 'down_proj.weight'])
+        sh = sh[0] if sh else g(K.common.silu_mul(g(x, gu) if hg is None else hg), dn)
         ed = [W.get('edit/' + n) for n in ('mlp.experts.down_proj', s + 'down_proj.weight')]
+        if layer > 0 and wts is not None and ed == [None, None]:
+            return y, wts, sh, lg[:, 256]
         return K.common.moe_out(y, wts, sh, lg[:, 256], *(e and (e['B'], e['s']) for e in ed))
 
     @staticmethod
@@ -901,6 +926,8 @@ class Decoder:
         self.db = torch.zeros(off, dtype=torch.uint8, device=dev)
         views = lambda b: {n: b[o:o + nb].view(dt).view(R, *sh) for n, (o, nb, sh, dt) in spans.items()}  # noqa
         self.h, self.d = views(self.hb), views(self.db)
+        self.hn = {n: (v.view(torch.int16) if v.dtype == torch.bfloat16 else v).numpy() for n, v in self.h.items()}
+        self.emb_np, self.cs = m.embed_w.view(torch.int16).numpy(), {}
         self.graphs, self.gpool, self.graph = {}, None, GRAPH and cuda
         self.ev = torch.cuda.Event() if cuda else None
 
@@ -921,31 +948,46 @@ class Decoder:
         """rows: [(slot, token fed, sampler)], sampler = (temperature, top_p, top_k, min_p, repetition, frequency,
         presence, seed); temperature <= 0: greedy. -> (logits [B, V] (static, valid until the next step; with the
         sampler's bias / penalties applied in place, so pass neutral ones for rows sampled on the host), sampled
-        tokens: B host ints). Advances the slots' pos / rpos / ple."""
-        m, H, B = self.m, self.h, len(rows)
-        need, sort, pen, minp, rpos = 0, False, False, False, []
+        tokens: B host ints). Advances the slots' pos / rpos / ple. The host buffer is written through numpy views
+        (a torch setitem costs ~1 us, numpy's ~0.1: this prep is on every step's critical path)."""
+        m, N, B = self.m, self.hn, len(rows)
+        need, sort, pen, minp, r16 = 0, False, False, False, []
         for i, (k, t, sp) in enumerate(rows):
             s = self.seqs[k]
-            r16, s.ple = ngram_rows([t], s.ple, *m.ple_hash)
-            H['emb'][i] = m.embed_w[t]
-            H['pe'][i] = torch.from_numpy(m.ple_table.gather(r16.flatten().numpy())).view(-1)
+            r, s.ple = ngram_rows([t], s.ple, *m.ple_hash)
+            r16.append(r.numpy())
+            N['emb'][i] = self.emb_np[t]
             temp, top_p, top_k, min_p, rep, freq, pres, seed = sp
             for n, v in (('P0', s.pos), ('slots', k), ('slots64', k), ('tok', t), ('step', s.pos + 1),
                          ('seed', seed & 0x7FFFFFFFFFFFFFFF), ('temp', temp), ('top_p', top_p), ('top_k', top_k),
                          ('min_p', min_p), ('rep', rep), ('freq', freq), ('pres', pres)):
-                H[n][i] = v
+                N[n][i] = v
+            N['cos'][i], N['sin'][i] = self._cos_sin(s.rpos)
             sort |= temp > 0 and (0 < top_k < self.V or top_p < 1)
             # penalties / bias: a request without them never reads its counts, so a batch with none skips them
             pen |= rep != 1 or freq != 0 or pres != 0 or k in self.has_bias
             minp |= temp > 0 and min_p > 0
             need = max(need, s.pos + 1)
-            rpos.append(s.rpos)
-        H['cos'][:B], H['sin'][:B] = ref.mrope_cos_sin(torch.tensor(rpos).expand(3, B))
+        N['pe'][:B] = m.ple_table.gather(np.concatenate(r16).reshape(-1)).reshape(B, -1)
         self._launch((B, self._ng(need), sort, pen, minp), B)
         for k, _, _ in rows:
             self.seqs[k].pos += 1
             self.seqs[k].rpos += 1
         return self.lg[:B], self.tok_h[:B].tolist()
+
+    CS = 256  # positions per cached cos / sin block
+
+    def _cos_sin(self, p):
+        """cos, sin [64] (numpy) of the text position p: ref.mrope_cos_sin's, computed a block of CS positions at a
+        time (the same bits as one row: tests/test_model_ops.py); a few blocks kept (rows decode near each other)."""
+        b, o = divmod(p, self.CS)
+        c = self.cs.get(b)
+        if c is None:
+            if len(self.cs) >= 64:
+                self.cs.clear()
+            c = self.cs[b] = [x.numpy() for x in ref.mrope_cos_sin(torch.arange(b * self.CS, (b + 1) * self.CS)
+                                                                   .expand(3, self.CS))]
+        return c[0][o], c[1][o]
 
     def verify(self, k, toks, sp):
         """Speculative verify (ARCHITECTURE §5) of toks = [anchor] + drafts in slot k: every row's logits and the
@@ -966,7 +1008,8 @@ class Decoder:
             H[name][:n] = v
         H['tok'][:n] = torch.tensor(toks)
         H['step'][:n] = torch.arange(s.pos + 1, s.pos + n + 1)
-        H['cos'][:n], H['sin'][:n] = ref.mrope_cos_sin(torch.arange(s.rpos, s.rpos + n).expand(3, n))
+        for i in range(n):
+            self.hn['cos'][i], self.hn['sin'][i] = self._cos_sin(s.rpos + i)
         sort = temp > 0 and (0 < top_k < self.V or top_p < 1)
         pen = rep != 1 or freq != 0 or pres != 0 or k in self.has_bias
         self._launch(('v', n, self._ng(s.pos + n), sort, pen, temp > 0 and min_p > 0), n)
@@ -999,8 +1042,8 @@ class Decoder:
                 p = self.rec.p[dn_index(i), :n]  # (z: the replay's outputs are discarded)
                 qkv, z, ga, gb = (p[:, a:b].view(1, n, -1) for a, b in ((0, 8192), (8192, 12288), (12288, 12320),
                                                                         (12320, 12352)))
-                K.deltanet.step(qkv, ga, gb, z, W['k/dn'], st.dn[:, dn_index(i)], st.conv[:, dn_index(i)], sl, cnt)
-                K.common.commit_hist(st.conv[:, dn_index(i)], sl, qkv, cnt)
+                K.deltanet.step(qkv, ga, gb, z, W['k/dn'], st.dn[:, dn_index(i)], st.conv[:, dn_index(i)], sl, cnt,
+                                hist=True)
             else:
                 K.qsa.commit_tail(st.itail[:, i // 4], st.irope, sl, self.rec.iqk[i // 4, :n, 512:].view(1, n, -1),
                                   r(d['cos']), r(d['sin']), d['P0'][:1], cnt)
@@ -1042,7 +1085,7 @@ class Decoder:
         d = {f: v[:B if f in self.SEQ_FIELDS else rows] for f, v in self.d.items()}
         sl = d['slots64']
         v = SimpleNamespace(dn=st.dn, conv=st.conv, pconv=st.pconv, itail=st.itail, irope=st.irope,
-                            irope_next=st.irope_next, slots=d['slots'], P0=d['P0'], tbl=self.tbl.index_select(0, sl),
+                            irope_next=st.irope_next, slots=d['slots'], P0=d['P0'], tbl=self.tbl,
                             B=B, n=n, decode=True, ng=ng, one=self.one[:B], verify=verify, rec=self.rec,
                             taps=self.taps[:rows])
         lg = self.m._k_core(v, d['emb'], d['pe'], d['cos'], d['sin'], last=False, out=self.lg[:rows])

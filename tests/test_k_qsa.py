@@ -94,16 +94,29 @@ def write_steps(pool, W, s, tbl, cuts, slot=1):
     for z in cuts + [len(s.k)]:
         P0 = torch.tensor([a], dtype=torch.int32)
         sl = slice(a, z)
-        if z - a == 1:  # a decode step: write() commits the tail itself (into irope_next, as Model._k_core)
-            irn = irope.clone()
+        if z - a == 1:  # a decode step: write() commits the tail itself, irope in place (as Model._k_core)
             qsa.write(s.k[sl], s.v[sl], s.iqk[sl, 512:], s.cos[sl], s.sin[sl], W, pool, LAYER, tbl[None], P0, itail,
-                      irope, slots, irn)
-            irope.copy_(irn)
+                      irope, slots, irope)
         else:
             qsa.write(s.k[sl], s.v[sl], s.iqk[sl, 512:], s.cos[sl], s.sin[sl], W, pool, LAYER, tbl[None], P0, itail,
                       irope, slots)
             qsa.commit_tail(itail, irope, slots, s.iqk[None, sl, 512:], s.cos[None, sl], s.sin[None, sl], P0)
         a = z
+
+
+def test_decode_tail_irope_in_place():
+    """A decode step writes irope in place (one irope per slot, shared by the 10 QSA layers): it may change only at a
+    group start (pos % 4 == 0). At pos % 4 == 3 the next QSA layer still reads it to finish the group."""
+    gen = torch.Generator().manual_seed(1)
+    W, s, tbl = weights(gen), Seq(8, gen), torch.tensor([5, 2, 9])
+    pool, slots = make_pool(), torch.tensor([1], dtype=torch.int32)
+    for p in range(8):
+        itail, irope = torch.zeros(3, 3, 128, dtype=torch.bfloat16), torch.randn(3, 2, 64, generator=gen)
+        before = irope.clone()
+        qsa.write(s.k[p:p + 1], s.v[p:p + 1], s.iqk[p:p + 1, 512:], s.cos[p:p + 1], s.sin[p:p + 1], W, pool, LAYER,
+                  tbl[None], torch.tensor([p], dtype=torch.int32), itail, irope, slots, irope)
+        want = torch.stack([s.cos[p], s.sin[p]]) if p % 4 == 0 else before[1]
+        assert torch.equal(irope[1], want) and torch.equal(irope[[0, 2]], before[[0, 2]]), p
 
 
 def test_write_format_and_group_keys_across_steps():
@@ -112,7 +125,7 @@ def test_write_format_and_group_keys_across_steps():
     s = Seq(T, gen)
     tbl = torch.tensor([5, 2, 9])
     pool = make_pool()
-    write_steps(pool, W, s, tbl, [3, 4, 9, 10, 11, 30, 31])  # tails of 0..3 rows carried between steps
+    write_steps(pool, W, s, tbl, [3, 4, 9, 10, 11, 12, 13, 30, 31])  # tails of 0..3 rows carried between steps
     K, V = kv_deq(pool, tbl, T)
     kn = ref.apply_rope(ref.rms_norm(s.k.float().view(T, 2, 256), W['k_norm'].float()), s.cos, s.sin)
     print(f'K vs format rel {rel(K, quant4(kn)):.2e}, V {rel(V, quant4(s.v.float().view(T, 2, 256))):.2e}; '
@@ -166,6 +179,9 @@ def test_dense_prefill_and_short_decode():
     for splits in (8, 1):
         got = qsa.attention(s.qg[rows], s.cos[rows], s.sin[rows], W, pool, LAYER, tbl[None], P0, 50, splits=splits)
         check(f'sparse path, <= 512 groups, splits={splits}', got, want[rows], base)
+    trow = torch.tensor([1], dtype=torch.int32)  # the page table as row 1 of a bigger table (decode: rows by slot)
+    assert torch.equal(got, qsa.attention(s.qg[rows], s.cos[rows], s.sin[rows], W, pool, LAYER,
+                                          torch.stack([tbl.flip(0), tbl]), P0, 50, splits=1, trow=trow))
 
 
 def test_long_context_selection_and_sparse_attention():
@@ -221,6 +237,8 @@ def test_batched_decode_selection():
     for b in range(2):
         one = qsa.select(iq[b:b + 1], cos[b:b + 1], sin[b:b + 1], W, pool, LAYER, tbl[b:b + 1], P0[b:b + 1], 1, ng=1024)
         assert torch.equal(both[b:b + 1], one) and int(both[b].max()) < (int(P0[b]) + 1) // 4, b
+    trow = torch.tensor([1, 0], dtype=torch.int32)  # rows of the page table by slot
+    assert torch.equal(both, qsa.select(iq, cos, sin, W, pool, LAYER, tbl.flip(0), P0, 1, ng=1024, trow=trow))
 
 
 def test_real_layer_4bit_error(tag='default'):

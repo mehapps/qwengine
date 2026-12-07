@@ -18,7 +18,7 @@ API
                                     one runs); a cold row is a random 4 KB SSD read
     gated, normed = gate(kp, v, x, wk, wq, wc, normed=None, prev=None)
                                     kp = (emb @ key_proj^T) * scale [T, 8192], v = (emb @ value_proj^T) * scale
-                                    [T, 2048], x [T, 8192] residual; norm weights [8192]. -> gated fp32, normed bf16
+                                    [T, 2048] (any row strides: column views of one GEMM), x [T, 8192] residual; norm weights [8192]. -> gated fp32, normed bf16
                                     (into normed if given, e.g. a speculative verify's record). prev = (y [T, 2048],
                                     inj [T, 4]): first x += y * inj per stream, in place (hc.write).
     conv(x, gated, normed, w, hist, slots)
@@ -97,7 +97,8 @@ class Table:
             assert meta['dtype'] == 'F8_E4M3'
             mm = maps.setdefault(path, np.memmap(path, np.uint8, 'r'))
             a, z = meta['data_offsets']
-            self.shards.append(mm[8 + hlen + a:8 + hlen + z].reshape(meta['shape']))
+            # (a plain ndarray view: indexing a np.memmap costs ~3 us more per row)
+            self.shards.append(mm[8 + hlen + a:8 + hlen + z].reshape(meta['shape']).view(np.ndarray))
             self.fd.append(fds.setdefault(path, os.open(path, os.O_RDONLY)))
             self.base.append(8 + hlen + a)
         for mm in maps.values():  # a miss reads its 4 KB page, not the default 128 KB around it (2.3x faster cold)
@@ -125,9 +126,11 @@ class Table:
         out = np.empty((len(rows), 128), np.uint8)
         if len(rows) <= 1024:
             shard, local = np.divmod(rows, self.per_shard)
-            for s, r in zip(shard.tolist(), local.tolist()):
+            sl = list(zip(shard.tolist(), local.tolist()))
+            for s, r in sl:
                 os.posix_fadvise(self.fd[s], self.base[s] + r * 128, 128, os.POSIX_FADV_WILLNEED)
-            self._copy(rows, out, np.arange(len(rows)))
+            for i, (s, r) in enumerate(sl):  # (per row: _copy's per-shard masks cost ~4x this at decode sizes)
+                out[i] = self.shards[s][r]
         else:
             list(self.io.map(lambda ix: self._copy(rows, out, ix), np.array_split(np.argsort(rows), 64)))
         return out
@@ -144,14 +147,14 @@ def fetch(table, rows):
 
 
 @triton.jit
-def _gate_kernel(kp_ptr, v_ptr, x_ptr, y_ptr, inj_ptr, wk_ptr, wq_ptr, wc_ptr, g_ptr, nrm_ptr, D: tl.constexpr,
-                 HAS_W: tl.constexpr):
+def _gate_kernel(kp_ptr, v_ptr, skp, sv, x_ptr, y_ptr, inj_ptr, wk_ptr, wq_ptr, wc_ptr, g_ptr, nrm_ptr,
+                 D: tl.constexpr, HAS_W: tl.constexpr):
     t, s = tl.program_id(0), tl.program_id(1)
     i = tl.arange(0, D)
     row = t * (4 * D) + s * D + i
     gdc_wait()
     gdc_launch_dependents()
-    kp = tl.load(kp_ptr + row).to(tl.float32)
+    kp = tl.load(kp_ptr + t * skp + s * D + i).to(tl.float32)
     key = kp * tl.rsqrt(tl.sum(kp * kp, 0) / D + 1e-6) * (1.0 + tl.load(wk_ptr + s * D + i).to(tl.float32))
     x = tl.load(x_ptr + row).to(tl.float32)
     if HAS_W:  # the previous block's pending write-back x += y * inj (hc.write), stored for conv to add to
@@ -161,7 +164,7 @@ def _gate_kernel(kp_ptr, v_ptr, x_ptr, y_ptr, inj_ptr, wk_ptr, wq_ptr, wc_ptr, g
     q = x * tl.rsqrt(tl.sum(x * x, 0) / D + 1e-6) * (1.0 + tl.load(wq_ptr + s * D + i).to(tl.float32))
     g = tl.sum(key * q, 0) / 45.254833995939045  # sqrt(2048)
     g = tl.where(g > 0, 1.0, tl.where(g < 0, -1.0, 0.0)) * tl.sqrt(tl.maximum(tl.abs(g), 1e-6))
-    gated = sigmoid(g) * tl.load(v_ptr + t * D + i).to(tl.float32)
+    gated = sigmoid(g) * tl.load(v_ptr + t * sv + i).to(tl.float32)
     normed = gated * tl.rsqrt(tl.sum(gated * gated, 0) / D + 1e-6) * (1.0 + tl.load(wc_ptr + s * D + i).to(tl.float32))
     tl.store(g_ptr + row, gated)
     tl.store(nrm_ptr + row, to_bf16(normed))
@@ -171,9 +174,9 @@ def gate(kp, v, x, wk, wq, wc, normed=None, prev=None):
     T = x.shape[0]
     gated = torch.empty(T, C, device=x.device)
     normed = torch.empty(T, C, dtype=torch.bfloat16, device=x.device) if normed is None else normed
-    assert normed.is_contiguous() and x.is_contiguous()
+    assert normed.is_contiguous() and x.is_contiguous() and kp.stride(1) == v.stride(1) == 1  # (rows: any stride)
     y, inj = (t.contiguous() for t in prev) if prev is not None else (x, x)
-    _gate_kernel[(T, 4)](kp.contiguous(), v.contiguous(), x, y, inj, wk, wq, wc, gated, normed, D=D,
+    _gate_kernel[(T, 4)](kp, v, kp.stride(0), v.stride(0), x, y, inj, wk, wq, wc, gated, normed, D=D,
                          HAS_W=prev is not None, num_warps=4, launch_pdl=PDL)
     return gated, normed
 
@@ -224,7 +227,8 @@ def compile_cases():
     yield ('ple.ngram', _ngram_kernel, dict(ids_ptr='*i64', st_ptr='*i64', slots_ptr='*i32', m_ptr='*i64',
                                             size_ptr='*i64', off_ptr='*i64', rows_ptr='*i64', n='i32'),
            dict(EOS=EOS, BT=32), 4)
-    yield ('ple.gate', _gate_kernel, dict(kp_ptr='*bf16', v_ptr='*bf16', x_ptr='*fp32', y_ptr='*fp32', inj_ptr='*fp32',
+    yield ('ple.gate', _gate_kernel, dict(kp_ptr='*bf16', v_ptr='*bf16', skp='i32', sv='i32', x_ptr='*fp32',
+                                          y_ptr='*fp32', inj_ptr='*fp32',
                                           wk_ptr='*bf16', wq_ptr='*bf16', wc_ptr='*bf16', g_ptr='*fp32',
                                           nrm_ptr='*bf16'), dict(D=D, HAS_W=True), 4)
     yield ('ple.conv', _conv_kernel, dict(x_ptr='*fp32', g_ptr='*fp32', nrm_ptr='*bf16', w_ptr='*bf16', h_ptr='*bf16',

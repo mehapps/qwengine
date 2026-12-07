@@ -109,7 +109,8 @@ def _store(x, ptr, sptr, tok, layer, j, F: tl.constexpr, GS: tl.constexpr):
 
 @triton.jit
 def _write_kernel(k_ptr, v_ptr, ik_ptr, sx, sik, cos_ptr, sin_ptr, kw_ptr, ikw_ptr, kp_ptr, ks_ptr, vp_ptr, vs_ptr,
-                  ikp_ptr, iks_ptr, layer, tbl_ptr, tw, p0_ptr, itail_ptr, its, irope_ptr, irs, slots_ptr, irn_ptr, n,
+                  ikp_ptr, iks_ptr, layer, tbl_ptr, tw, trow_ptr, p0_ptr, itail_ptr, its, irope_ptr, irs, slots_ptr,
+                  irn_ptr, n,
                   KF: tl.constexpr, VF: tl.constexpr, GS: tl.constexpr, RK: tl.constexpr, RV: tl.constexpr,
                   IKB: tl.constexpr, TAIL: tl.constexpr):
     b, t = tl.program_id(0) // n, tl.program_id(0) % n
@@ -118,7 +119,8 @@ def _write_kernel(k_ptr, v_ptr, ik_ptr, sx, sik, cos_ptr, sin_ptr, kw_ptr, ikw_p
     gdc_launch_dependents()
     P0 = tl.load(p0_ptr + b)
     pos = P0 + t
-    page = tl.load(tbl_ptr + b * tw + pos // 256)
+    tb = tbl_ptr + tl.load(trow_ptr + b) * tw
+    page = tl.load(tb + pos // 256)
     tok = page * 256 + pos % 256
     for j in tl.static_range(2):
         rr = tl.full([1], r, tl.int32)
@@ -152,7 +154,7 @@ def _write_kernel(k_ptr, v_ptr, ik_ptr, sx, sik, cos_ptr, sin_ptr, kw_ptr, ikw_p
         sv = tl.load(sn + d, mask=d < 64, other=0.)
         key = (xn * c + tl.where(d < 64, mp, 0.) * sv) * rs
         g = pos // 4
-        gpage = tl.load(tbl_ptr + b * tw + g // 64)
+        gpage = tl.load(tb + g // 64)
         grow = gpage * 64 + g % 64
         if IKB:
             tl.store(ikp_ptr + grow * _IK_G + layer * _ID + d, to_bf16(key))
@@ -167,7 +169,21 @@ def _write_kernel(k_ptr, v_ptr, ik_ptr, sx, sik, cos_ptr, sin_ptr, kw_ptr, ikw_p
               P0, 1, 1, b)
 
 
-def write(k, v, ik, cos, sin, W, pool, layer, tbl, P0, itail, irope, slots, irope_next=None):
+_ROWS = {}
+
+
+def _trow(trow, P0):
+    """The tbl row of each sequence: trow [B] int32 (e.g. the slots, with tbl the whole slot-indexed table: no
+    per-step gather), default 0..B-1."""
+    if trow is not None:
+        return trow
+    r = _ROWS.get(P0.device)
+    if r is None or len(r) < len(P0):
+        r = _ROWS[P0.device] = torch.arange(max(128, len(P0)), dtype=torch.int32, device=P0.device)
+    return r
+
+
+def write(k, v, ik, cos, sin, W, pool, layer, tbl, P0, itail, irope, slots, irope_next=None, trow=None):
     B = len(P0)
     n = k.shape[0] // B
     assert irope_next is None or (n == 1 and irope_next.stride(0) == irope.stride(0))
@@ -176,7 +192,8 @@ def write(k, v, ik, cos, sin, W, pool, layer, tbl, P0, itail, irope, slots, irop
     assert v.stride(0) == sx and k.stride(1) == v.stride(1) == ik.stride(1) == 1
     _write_kernel[(B * n,)](k, v, ik, sx, ik.stride(0), cos.contiguous(), sin.contiguous(),
                             W['k_norm'], W['ik_norm'], pool['k'], pool['ks'], pool['v'], pool['vs'], pool['ik'],
-                            pool.get('iks', pool['ik']), layer, tbl, tbl.stride(0), P0, itail, itail.stride(0), irope,
+                            pool.get('iks', pool['ik']), layer, tbl, tbl.stride(0), _trow(trow, P0), P0, itail,
+                            itail.stride(0), irope,
                             irope.stride(0), slots, irope if irope_next is None else irope_next, n, **FMT,
                             TAIL=irope_next is not None, num_warps=4, launch_pdl=PDL)
 
@@ -192,7 +209,7 @@ def _tail(it_ptr, its, ir_ptr, irs, slot, ik_ptr, sib, sit, cos_ptr, sin_ptr, P0
     src = tl.minimum(tl.maximum(q - P0, 0), n - 1)
     x = tl.load(ik_ptr + b.to(tl.int64) * sib + src[:, None].to(tl.int64) * sit + d[None, :], mask=m, other=0.)
     tl.store(it_ptr + slot * its + i[:, None] * _ID + d[None, :], x.to(it_ptr.dtype.element_ty), mask=m)
-    if start >= P0:
+    if (start >= P0) & (start < P0 + cnt):  # the new tail starts in this step (else: irope may be live, see _k_core)
         e = tl.arange(0, 64)
         row = b * n + tl.minimum(start - P0, n - 1)
         tl.store(ir_ptr + slot * irs + e, tl.load(cos_ptr + row * 64 + e))
@@ -224,7 +241,8 @@ def commit_tail(itail, irope, slots, ik, cos, sin, P0, counts=None):
 
 
 @triton.jit
-def _score_kernel(iq_ptr, si, cos_ptr, sin_ptr, qw_ptr, ikp_ptr, iks_ptr, layer, tbl_ptr, tw, p0_ptr, key_ptr, kb, n,
+def _score_kernel(iq_ptr, si, cos_ptr, sin_ptr, qw_ptr, ikp_ptr, iks_ptr, layer, tbl_ptr, tw, trow_ptr, p0_ptr, key_ptr,
+                  kb, n,
                   NG, q0, BQ: tl.constexpr, BG: tl.constexpr, IKB: tl.constexpr):
     """int64 sort keys [rows, NG] for the rows of one sequence: (score bits << 20) | (2^20 - 1 - group), -1 where the
     group isn't finished yet. Scores are >= 0 (sum of ReLUs), so their fp32 bits order like the scores; the low bits
@@ -237,7 +255,7 @@ def _score_kernel(iq_ptr, si, cos_ptr, sin_ptr, qw_ptr, ikp_ptr, iks_ptr, layer,
     done = (tl.load(p0_ptr + b) + t + 1) // 4
     g = tl.program_id(0) * BG + tl.arange(0, BG)
     gm = g < NG
-    page = tl.load(tbl_ptr + b * tw + tl.minimum(g, NG - 1) // 64, mask=gm, other=0)
+    page = tl.load(tbl_ptr + tl.load(trow_ptr + b) * tw + tl.minimum(g, NG - 1) // 64, mask=gm, other=0)
     grow = page * 64 + g % 64
     d = tl.arange(0, _ID)
     k = tl.load(ikp_ptr + grow[None, :] * _IK_G + layer * _ID + d[:, None], mask=gm[None, :], other=0.).to(tl.bfloat16)
@@ -256,7 +274,7 @@ def _score_kernel(iq_ptr, si, cos_ptr, sin_ptr, qw_ptr, ikp_ptr, iks_ptr, layer,
              mask=tm[:, None] & gm[None, :])
 
 
-def select(iq, cos, sin, W, pool, layer, tbl, P0, n, ng=None):
+def select(iq, cos, sin, W, pool, layer, tbl, P0, n, ng=None, trow=None):
     B = len(P0)
     dev = iq.device
     NG = int((P0.max() + n) // 4) if ng is None else ng  # ng: a fixed group count (decode graphs: no host read)
@@ -270,7 +288,8 @@ def select(iq, cos, sin, W, pool, layer, tbl, P0, n, ng=None):
         keys = torch.empty(B, m, NG, dtype=torch.int64, device=dev)
         _score_kernel[(triton.cdiv(NG, BG), triton.cdiv(m, BQ), B)](
             iq, iq.stride(0), cos.contiguous(), sin.contiguous(), W['iq_norm'], pool['ik'],
-            pool.get('iks', pool['ik']), layer, tbl, tbl.stride(0), P0, keys, keys.stride(0), n, NG, q0, BQ=BQ, BG=BG,
+            pool.get('iks', pool['ik']), layer, tbl, tbl.stride(0), _trow(trow, P0), P0, keys, keys.stride(0), n, NG,
+            q0, BQ=BQ, BG=BG,
             IKB=FMT['IKB'], num_warps=4, launch_pdl=PDL)
         val, idx = keys.topk(min(TOPK, NG), -1)
         idx = torch.where(val >= 0, idx, 1 << 30).sort(-1).values  # ascending group order; invalid ones last
@@ -318,7 +337,8 @@ def _block(q, acc, m_i, l_i, kp, ks, vp, vs, tok, ok, layer, j, KF: tl.constexpr
 
 
 @triton.jit
-def _attn_kernel(qg_ptr, qn_ptr, cos_ptr, sin_ptr, qw_ptr, kp, ks, vp, vs, layer, tbl_ptr, tw, p0_ptr, sel_ptr, o_ptr,
+def _attn_kernel(qg_ptr, qn_ptr, cos_ptr, sin_ptr, qw_ptr, kp, ks, vp, vs, layer, tbl_ptr, tw, trow_ptr, p0_ptr,
+                 sel_ptr, o_ptr,
                  po_ptr, pm_ptr, n, NQB, SQ: tl.constexpr, DENSE: tl.constexpr, BQ: tl.constexpr, M: tl.constexpr,
                  NS: tl.constexpr, KF: tl.constexpr, VF: tl.constexpr, GS: tl.constexpr, RK: tl.constexpr,
                  RV: tl.constexpr):
@@ -331,6 +351,7 @@ def _attn_kernel(qg_ptr, qn_ptr, cos_ptr, sin_ptr, qw_ptr, kp, ks, vp, vs, layer
     rm = (qi < BQ) & (t0 + qi < n)
     trow = b * n + tl.minimum(t0 + qi, n - 1)
     gdc_wait()
+    tb = tbl_ptr + tl.load(trow_ptr + b) * tw
     P0 = tl.load(p0_ptr + b)
     pos = P0 + tl.minimum(t0 + qi, n - 1)
     # q: rows of 256 dims inside the q_proj row ([16 heads x 512], row stride SQ, a multiple of 512): hrow is the
@@ -348,7 +369,7 @@ def _attn_kernel(qg_ptr, qn_ptr, cos_ptr, sin_ptr, qw_ptr, kp, ks, vp, vs, layer
         hi = tl.max(tl.where(rm, pos, 0), 0) + 1
         for k0 in range(0, hi, 64):
             p = k0 + i64
-            tok = tl.load(tbl_ptr + b * tw + p // 256, mask=p < hi, other=0) * 256 + p % 256
+            tok = tl.load(tb + p // 256, mask=p < hi, other=0) * 256 + p % 256
             ok = (p[None, :] <= pos[:, None]) & rm[:, None]
             acc, m_i, l_i = _block(q, acc, m_i, l_i, kp, ks, vp, vs, tok, ok, layer, j, KF, VF, GS)
     else:
@@ -369,7 +390,7 @@ def _attn_kernel(qg_ptr, qn_ptr, cos_ptr, sin_ptr, qw_ptr, kp, ks, vp, vs, layer
                 p = 4 * done + i64
                 valid = (i64 < 4) & (p <= qpos)
             pc = tl.maximum(p, 0)
-            tok = tl.load(tbl_ptr + b * tw + pc // 256, mask=valid, other=0) * 256 + pc % 256
+            tok = tl.load(tb + pc // 256, mask=valid, other=0) * 256 + pc % 256
             ok = valid[None, :] & rm[:, None]
             acc, m_i, l_i = _block(q, acc, m_i, l_i, kp, ks, vp, vs, tok, ok, layer, j, KF, VF, GS)
     gdc_launch_dependents()
@@ -410,7 +431,7 @@ def dense_bq(f):
     return 4 if f['KF'] or f['GS'] == 8 else 8
 
 
-def attention(qg, cos, sin, W, pool, layer, tbl, P0, n, sel=None, dense=False, splits=None):
+def attention(qg, cos, sin, W, pool, layer, tbl, P0, n, sel=None, dense=False, splits=None, trow=None):
     B = len(P0)
     rows = B * n
     dev = qg.device
@@ -431,7 +452,8 @@ def attention(qg, cos, sin, W, pool, layer, tbl, P0, n, sel=None, dense=False, s
         q = ref.rms_norm(qg.unflatten(1, (NH, 2, HD))[:, :, 0].float(), W['q_norm'].float())
         qn = kvpool.hadamard(ref.apply_rope(q, cos, sin), f['RK']).bfloat16().contiguous()
     _attn_kernel[(B * nqb, NKV, NS)](qg, qn, cos, sin, W['q_norm'], pool['k'], pool['ks'], pool['v'], pool['vs'], layer,
-                                     tbl, tbl.stride(0), P0, selp, o, po, pm, n, nqb, SQ=qg.stride(0), DENSE=dense,
+                                     tbl, tbl.stride(0), _trow(trow, P0), P0, selp, o, po, pm, n, nqb,
+                                     SQ=qg.stride(0), DENSE=dense,
                                      BQ=BQ, M=max(16, BQ * 8), NS=NS, **f, num_warps=8, launch_pdl=PDL)
     if NS > 1:
         _combine_kernel[(rows * NH,)](qg, po, pm, o, SQ=qg.stride(0), NS=NS, num_warps=4, launch_pdl=PDL)
@@ -445,7 +467,8 @@ VARIANTS = {'default': dict(KF=0, VF=0, GS=16, RK=0, RV=0, IKB=0), 'rot256': dic
 
 
 def compile_cases():
-    pool = dict(kp='*u8', ks='*fp8e4nv', vp='*u8', vs='*fp8e4nv', layer='i32', tbl_ptr='*i64', tw='i32', p0_ptr='*i32')
+    pool = dict(kp='*u8', ks='*fp8e4nv', vp='*u8', vs='*fp8e4nv', layer='i32', tbl_ptr='*i64', tw='i32',
+                trow_ptr='*i32', p0_ptr='*i32')
     for vn, f in VARIANTS.items():
         tag = '' if vn == 'default' else f' [{vn}]'
         types = {}
@@ -456,13 +479,14 @@ def compile_cases():
                dict(k_ptr='*bf16', v_ptr='*bf16', ik_ptr='*bf16', sx='i32', sik='i32', cos_ptr='*fp32', sin_ptr='*fp32',
                     kw_ptr='*bf16',
                     ikw_ptr='*bf16', kp_ptr=types['kp'], ks_ptr=types['ks'], vp_ptr=types['vp'], vs_ptr=types['vs'],
-                    ikp_ptr=ik, iks_ptr='*fp32', layer='i32', tbl_ptr='*i64', tw='i32', p0_ptr='*i32',
+                    ikp_ptr=ik, iks_ptr='*fp32', layer='i32', tbl_ptr='*i64', tw='i32', trow_ptr='*i32', p0_ptr='*i32',
                     itail_ptr='*bf16', its='i64', irope_ptr='*fp32', irs='i64', slots_ptr='*i32', irn_ptr='*fp32',
                     n='i32'), dict(f, TAIL=True), 4)
         yield ('qsa.score' + tag, _score_kernel,
                dict(iq_ptr='*bf16', si='i32', cos_ptr='*fp32', sin_ptr='*fp32', qw_ptr='*bf16', ikp_ptr=ik,
                     iks_ptr='*fp32',
-                    layer='i32', tbl_ptr='*i64', tw='i32', p0_ptr='*i32', key_ptr='*i64', kb='i64', n='i32', NG='i32',
+                    layer='i32', tbl_ptr='*i64', tw='i32', trow_ptr='*i32', p0_ptr='*i32', key_ptr='*i64', kb='i64',
+                    n='i32', NG='i32',
                     q0='i32'), dict(BQ=16, BG=64, IKB=f['IKB']), 4)
         at = dict(pool, **types, qg_ptr='*bf16', qn_ptr='*bf16', cos_ptr='*fp32', sin_ptr='*fp32', qw_ptr='*bf16', sel_ptr='*i32',
                   o_ptr='*bf16', po_ptr='*fp32', pm_ptr='*fp32', n='i32', NQB='i32')
