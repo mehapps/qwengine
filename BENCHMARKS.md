@@ -12,17 +12,22 @@ Scripts: `tests/gpu_profile.py`, `tests/gpu_window_a.py`, `tests/gpu_window_b.py
 
 | case | tok/s |
 |---|---|
-| 1 request, short context, HTTP, spec off (2026-12-08) | 211–213 |
-| 1 request after a 134k prompt, HTTP, spec off (2026-12-08) | 173.3 |
-| batch of 2 / 3 / 4 (aggregate, HTTP, 512 tokens each, 2026-12-08) | 331 / 409 / 478 |
-| 4 concurrent requests through the HTTP server (574 tokens incl. prefill, 2026-12-08) | 257 |
+| 1 request, short context, HTTP, spec off | 242–247 |
+| 1 request after a 134k prompt, HTTP, spec off | 189 |
+| batch of 2 / 3 / 4 (aggregate, HTTP, 512 tokens each) | 389 / 512 / 608 |
+| 4 concurrent requests through the HTTP server (574 tokens incl. prefill) | 314 |
+| same four rows before the 12-08 decode work | 211–213 / 173 / 331, 409, 478 / 257 |
 | before the 12-05 kernel work (engine level): 1 request short / after 128k / batch 2, 3, 4 / 4 concurrent HTTP | 120.6 / 107.2 / 205 / 276 / 329 / 174 |
 
 The 2026-12-05 decode work (FP8 GEMV/MMA by weight width, per-pair MoE GEMV, ~1,520 -> ~700 launches per token) took a
 plain step from 8.6 to ~4.5 ms; programmatic dependent launch (PDL) on the decode kernels then took it to ~4.3 ms
-(`QW_PDL=0` turns it off). Decode and spec-verify rows are bit-identical to the same row computed alone at T = 1
-(`tests/gpu_fp8_exact.py`, `tests/gpu_moe_exact.py`, `tests/gpu_decode_exact.py`). The 2026-12-08 rows were measured over
-HTTP on the production server while it had no other traffic (`tests/gpu_decode_http.py`: tok/s = (tokens - 1) /
+(`QW_PDL=0` turns it off). The 2026-12-08 work took it to ~3.7 ms: routing fused into the per-pair MoE GEMVs and a
+cheaper NVFP4 decode, the shared expert's gate|up and the router in one launch, `moe_out` folded into the next
+hyper-connection mix, FP8 decode tiles and paired projections, the DeltaNet conv history advanced inside the step,
+cheaper host-side step prep, and the checkpoint's already-loaded tensors dropped from the page cache at startup so the
+PLE table stays cached (before, most decode steps waited on random SSD reads). Decode and spec-verify rows are bit-identical to the same row computed alone at T = 1
+(`tests/gpu_fp8_exact.py`, `tests/gpu_moe_exact.py`, `tests/gpu_decode_exact.py`). The rows above were measured 2026-12-08 over
+HTTP on the production server (second run after a restart) while it had no other traffic (`tests/gpu_decode_http.py`: tok/s = (tokens - 1) /
 `timings.decode_s`; batch aggregate = sum of per-request rates, ~4–6% above wall-clock including prefill). Graph decode
 equals eager decode token for token.
 
@@ -30,21 +35,21 @@ equals eager decode token for token.
 
 | prompt | spec off | spec on | tokens / verify step | drafts kept |
 |---|---|---|---|---|
-| code (320 tokens) | 223 tok/s | 428 tok/s (1.92x) | 4.71 | 69% |
-| prose (148 tokens) | 215 tok/s | 237 tok/s (1.10x) | 1.17 | 51% |
-| tools offered, `tool_choice` auto (65 tokens) | 212 tok/s | 233 tok/s (1.10x) | 1.38 | 67% |
-| json_schema, greedy (77 tokens) | 206 tok/s | 242 tok/s (1.17x) | 1.35 | 79% |
-| json_schema, seeded T 0.8 (82 tokens) | 206 tok/s | 217 tok/s (1.05x) | 1.39 | 65% |
-| forced tool call (56 tokens) | 225 tok/s | 262 tok/s (1.16x) | 1.47 | 94% |
-| presence_penalty 1.5, seeded T 0.7 (320 tokens) | 217 tok/s | 237 tok/s (1.09x) | 2.60 | 62% |
-| logprobs, top 3 (200 tokens) | 223 tok/s | 428 tok/s (1.92x) | 5.00 | 74% |
+| code (320 tokens) | 255 tok/s | 487 tok/s (1.91x) | 4.78 | 71% |
+| prose (148 tokens) | 249 tok/s | 265 tok/s (1.06x) | 1.25 | 46% |
+| tools offered, `tool_choice` auto (65 tokens) | 249 tok/s | 287 tok/s (1.15x) | 1.55 | 69% |
+| json_schema, greedy (77 tokens) | 236 tok/s | 270 tok/s (1.15x) | 1.35 | 76% |
+| json_schema, seeded T 0.8 (82 tokens) | 230 tok/s | 227 tok/s (0.99x) | 1.15 | 62% |
+| forced tool call (56 tokens) | 260 tok/s | 288 tok/s (1.10x) | 1.44 | 85% |
+| presence_penalty 1.5, seeded T 0.7 (320 tokens) | 247 tok/s | 243 tok/s (0.99x) | 2.64 | 63% |
+| logprobs, top 3 (200 tokens) | 259 tok/s | 486 tok/s (1.88x) | 5.13 | 73% |
 
-Measured 2026-12-05 21:0x ET on the PDL build, single short runs (expect a few percent of noise). Every row speculates,
+Measured 2026-12-08 ~18:10 ET after the 12-08 decode work, single short runs (expect a few percent of noise). Every row speculates,
 including grammar (json_schema, forced tool call), penalties, logit_bias, min_p, min_tokens and logprobs: each draft
 row gets the sampler state plain decoding would have at that position, and host-sampled requests learn their own round
 costs, so the gate backs off when drafting doesn't pay. Output is identical with speculation on and off (greedy, and
 seeded sampling). The gate picks how many of the drafter's 7 drafts to
-verify (a stopping rule over widths 1..7) from learned costs, in plain steps of ~4.3 ms: drafter 0.5, verify fit 0.9;
+verify (a stopping rule over widths 1..7) from learned costs, in plain steps (~3.7 ms): drafter 0.5, verify fit 0.9;
 samples taken while a CUDA graph was captured are not learned. It keeps speculation from being slower than plain
 decode. On real traffic (first ~8 h after the change) it averaged ~3.8 tokens per round. Batched steps run plain.
 `QW_SPEC=0` turns it off.
@@ -65,7 +70,7 @@ can flip a greedy near-tie), so the check is on content, not exact text.
 | 178k-token prompt (release gate) | 19 s (17 s on 2026-12-05) |
 | ~942k-token prompt (1M needle test) | 136 s (~6.9k tok/s) |
 | 717k / 959k-token prompt, drafter loaded (HTTP) | 92 s (~7.8k tok/s) / 140 s (~6.8k tok/s), needle found, 0 OOMs |
-| 8k-token prompt | 2.3 s (~3.6k tok/s; fixed costs dominate short prompts) |
+| 6.3k / 12.7k / 25k-token prompt, cold (HTTP, 2026-12-08, before the decode work) | 0.51 / 0.98 / 1.91 s |
 | 16.7-megapixel image (65,536 patches), TTFT | 5.4–11.3 s (document / noise image, two runs) |
 
 ## Prefix cache (multi-turn chats)
