@@ -6,23 +6,25 @@ applied at runtime, defaults from `ARCHITECTURE.md` (FP8 dense weights, 4-bit K/
 CUDA-graph decode, DFlash2 speculative decoding for requests decoding alone). Single runs, greedy unless noted: expect a
 few percent of noise. Rows measured on the production server over HTTP share the GPU with live traffic.
 Scripts: `tests/gpu_profile.py`, `tests/gpu_window_a.py`, `tests/gpu_window_b.py`, `tests/gpu_spec.py`,
-`tests/gpu_concurrency.py`, and the release gate.
+`tests/gpu_concurrency.py`, `tests/gpu_decode_http.py`, and the release gate.
 
 ## Decode (tok/s)
 
 | case | tok/s |
 |---|---|
-| 1 request, short context, HTTP, spec off (`tests/gpu_spec.py`, 2026-12-05, with PDL) | 206–226 |
-| 1 request, short context (after 100 tokens), engine level, before the 12-05 kernel work | 120.6 |
-| 1 request, after a 128k prompt, before the 12-05 kernel work | 107.2 |
-| batch of 2 / 3 / 4 (aggregate, engine level), before the 12-05 kernel work | 205.4 / 275.8 / 329.1 |
-| 4 concurrent requests through the HTTP server (574 tokens incl. prefill), before the 12-05 kernel work | 174 |
+| 1 request, short context, HTTP, spec off (2026-12-08) | 211–213 |
+| 1 request after a 134k prompt, HTTP, spec off (2026-12-08) | 173.3 |
+| batch of 2 / 3 / 4 (aggregate, HTTP, 512 tokens each, 2026-12-08) | 331 / 409 / 478 |
+| 4 concurrent requests through the HTTP server (574 tokens incl. prefill, 2026-12-08) | 257 |
+| before the 12-05 kernel work (engine level): 1 request short / after 128k / batch 2, 3, 4 / 4 concurrent HTTP | 120.6 / 107.2 / 205 / 276 / 329 / 174 |
 
 The 2026-12-05 decode work (FP8 GEMV/MMA by weight width, per-pair MoE GEMV, ~1,520 -> ~700 launches per token) took a
 plain step from 8.6 to ~4.5 ms; programmatic dependent launch (PDL) on the decode kernels then took it to ~4.3 ms
 (`QW_PDL=0` turns it off). Decode and spec-verify rows are bit-identical to the same row computed alone at T = 1
-(`tests/gpu_fp8_exact.py`, `tests/gpu_moe_exact.py`, `tests/gpu_decode_exact.py`). The 128k and batched rows were not
-re-measured after it. Graph decode equals eager decode token for token.
+(`tests/gpu_fp8_exact.py`, `tests/gpu_moe_exact.py`, `tests/gpu_decode_exact.py`). The 2026-12-08 rows were measured over
+HTTP on the production server while it had no other traffic (`tests/gpu_decode_http.py`: tok/s = (tokens - 1) /
+`timings.decode_s`; batch aggregate = sum of per-request rates, ~4–6% above wall-clock including prefill). Graph decode
+equals eager decode token for token.
 
 ## Speculative decoding (DFlash2, `tests/gpu_spec.py`, HTTP, one request at a time)
 
@@ -42,7 +44,7 @@ including grammar (json_schema, forced tool call), penalties, logit_bias, min_p,
 row gets the sampler state plain decoding would have at that position, and host-sampled requests learn their own round
 costs, so the gate backs off when drafting doesn't pay. Output is identical with speculation on and off (greedy, and
 seeded sampling). The gate picks how many of the drafter's 7 drafts to
-verify (a stopping rule over widths 1..7) from learned costs, in plain steps of ~4.5 ms: drafter 0.5, verify fit 0.9;
+verify (a stopping rule over widths 1..7) from learned costs, in plain steps of ~4.3 ms: drafter 0.5, verify fit 0.9;
 samples taken while a CUDA graph was captured are not learned. It keeps speculation from being slower than plain
 decode. On real traffic (first ~8 h after the change) it averaged ~3.8 tokens per round. Batched steps run plain.
 `QW_SPEC=0` turns it off.
