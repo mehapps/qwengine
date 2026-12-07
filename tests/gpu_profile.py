@@ -3,11 +3,15 @@
   2. prefill 8k: tok/s with the PLE table's pages evicted (cold SSD reads) and again warm (no profiler), then the
      same 8k chunk loop under torch.profiler
   3. decode after ~100 tokens: graph == eager for 32 greedy tokens (fails the script if not), graph and eager tok/s,
-     64 graph and 32 eager steps under torch.profiler (eager shows the per-kernel launch cost the graph removes)
+     64 graph and 32 eager steps under torch.profiler (eager shows the per-kernel launch cost the graph removes).
+     Every decode here is prod's plain step for a `spec: false` greedy request (Engine.decode_step -> spec.Runner.step
+     -> _plain -> Engine._step_k -> Decoder.step: the B-row graph, device sampler, one event sync); the drafter is
+     loaded as in prod (QW_SPEC defaults on) but no request speculates, so a step is one token
   4. prefill QW_PROF_LONG (131072) tokens under torch.profiler (PLE pages evicted first: cold), then decode after
      it: graph and eager tok/s, 64 graph steps under torch.profiler
-  3b. batched decode: 4 different prompts, B = 1..4 rows per step (graphs), aggregate tok/s per B; and batch
-     invariance: one prompt in all 4 slots vs alone, greedy tokens equal and the first step's max |logit diff|
+  3b. batched decode (spec off, as 3): 4 different prompts, B = 1..4 rows per step (graphs), aggregate tok/s per
+     B; and batch invariance: one prompt in all 4 slots vs alone, greedy tokens equal and the first step's max |logit
+     diff|
   5. decode tile sweep: fp8.gemm at T = 1 on the decode shapes (the fused projections included), each tile candidate
      timed in a CUDA graph of 100 calls -> µs and GB/s of weight read (picks fp8.tiles for small T: by N only); the
      same for the MoE decode GEMVs (moe.pairs, moe.GEMV candidates) at T = 1 and T = 16 on layer 20's experts
@@ -21,9 +25,10 @@ import os
 import sys
 import time
 
-import torch
-from torch.autograd import DeviceType
-from torch.profiler import ProfilerActivity, profile
+os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')  # as server.py (prod)
+import torch  # noqa: E402
+from torch.autograd import DeviceType  # noqa: E402
+from torch.profiler import ProfilerActivity, profile  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -95,8 +100,9 @@ def evict_ple(eng):
         os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
 
 
-def start(eng, ids, max_tokens):
-    r = eng.request(None, max_tokens=max_tokens, prompt_ids=ids, temperature=0)
+def start(eng, ids, max_tokens, spec=None):
+    """spec=False: a `spec: false` request (decodes run prod's plain step, not speculative rounds)."""
+    r = eng.request(None, max_tokens=max_tokens, prompt_ids=ids, temperature=0, spec=spec)
     eng.start(r)
     return r
 
@@ -123,7 +129,7 @@ def batched(eng, tok):
     def launch(prompts):
         rs = []
         for k, ids in enumerate(prompts):
-            r = start(eng, ids, 4096)
+            r = start(eng, ids, 4096, spec=False)
             prefill(eng, r)
             eng.to_decode(r, k)
             rs.append(r)
@@ -267,7 +273,7 @@ def main():
     outs = {}
     for graph in (True, False):
         eng.dec.graph = graph
-        r = start(eng, ids, 4096)
+        r = start(eng, ids, 4096, spec=False)
         prefill(eng, r)
         eng.to_decode(r, 0)
         decode(eng, r, 32)
@@ -287,7 +293,7 @@ def main():
     # 4. long prefill, decode after it
     ids = filler(tok, LONG, 2)
     evict_ple(eng)
-    r = start(eng, ids, 1024)
+    r = start(eng, ids, 1024, spec=False)  # as gpu_decode_http's long case (spec off: no drafter taps)
     t = time.perf_counter()
     region(f'prefill {LONG // 1024}k', lambda: prefill(eng, r))
     print(f'4 prefill {LONG}: {LONG / (time.perf_counter() - t):.0f} tok/s (incl. profiler overhead and trace '
@@ -304,8 +310,9 @@ def main():
     moe_sweep(eng)
     free, total = torch.cuda.mem_get_info()
     print(f'\nVRAM: peak allocated {torch.cuda.max_memory_allocated() / GiB:.2f} GiB, free {free / GiB:.2f} of '
-          f'{total / GiB:.2f} GiB; decode graphs {sorted(k for k, g in eng.dec.graphs.items() if g is not None)}, '
-          f'failed captures {sorted(k for k, g in eng.dec.graphs.items() if g is None)}')
+          f'{total / GiB:.2f} GiB; decode graphs '
+          f'{sorted((k for k, g in eng.dec.graphs.items() if g is not None), key=str)}, '
+          f'failed captures {sorted((k for k, g in eng.dec.graphs.items() if g is None), key=str)}')
     print(f'GPU PROFILE DONE in {(time.time() - t0) / 60:.1f} min')
 
 
