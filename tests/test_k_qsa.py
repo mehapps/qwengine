@@ -325,3 +325,70 @@ def test_bf16_indexer_keys_selection():
     """bf16 indexer keys: the stored keys are bf16(key) and the selection is the top 512 by score on them."""
     with fmt(IKB=1):
         test_long_context_selection_and_sparse_attention()
+
+
+def test_fused_select_matches_ref():
+    """select's fused path (score histograms + _pick_kernel) == select_ref's int64 keys + torch.topk, bit for bit:
+    random scores, heavy ties (zero scores, duplicated keys, both past the candidate list: the rescan path), rows
+    with <= 512 finished groups, B = 2 by slot (trow), verify rows (n > 1)."""
+    gen = torch.Generator().manual_seed(5)
+    W, pool = weights(gen), make_pool(pages=65)
+    tbl = torch.arange(1, 65).view(2, 32)  # 2,048 groups per sequence
+    ik = pool['ik'].view(65, 64, 10, 128)
+
+    def same(P0, n, ng, trow=None, t=tbl):
+        P0 = torch.tensor(P0, dtype=torch.int32)
+        iq = torch.randn(len(P0) * n, 512, generator=gen).bfloat16()
+        cos, sin = torch.rand(len(P0) * n, 64, generator=gen), torch.rand(len(P0) * n, 64, generator=gen)
+        got = qsa.select(iq, cos, sin, W, pool, LAYER, t, P0, n, ng=ng, trow=trow)
+        want = qsa.select_ref(iq, cos, sin, W, pool, LAYER, t, P0, n, ng=ng, trow=trow)
+        assert torch.equal(got, want), (P0, n, (got != want).sum())
+        return got
+
+    same([5000], 1, 2048)
+    same([8191 - 4], 5, 2048)  # verify rows up to the last group of the bucket
+    same([3000, 4100], 3, 2048, torch.tensor([1, 0], dtype=torch.int32), tbl.flip(0))
+    s = same([1000, 2047, 2048], 1, 1024, None, torch.cat([tbl, tbl[:1]]))  # 250, 512 and 512 finished groups
+    assert int((s[0] >= 0).sum()) == 250 and torch.equal(s[0, :250], torch.arange(250, dtype=torch.int32))
+    for name, edit in (('zero scores', lambda: ik[1:65:2, :, LAYER].zero_()),  # (odd pages: half the groups)
+                       ('duplicated keys', lambda: ik[2:65:3, :, LAYER].copy_(ik[1, 0, LAYER]))):
+        saved = ik.clone()
+        edit()
+        if 'iks' in pool:  # equal keys need equal scales to tie
+            pool['iks'].view(65, 64, 10)[2:65:3, :, LAYER] = 0.5
+        same([7000], 1, 2048)
+        same([7000, 3500], 4, 2048)
+        ik.copy_(saved)
+
+
+def test_fused_select_adversarial_scores():
+    """Concentrated score distributions (one key everywhere, the score set by the fp8 scale iks): all equal, within
+    0.5% or 1e-5, zero but a few, a few hundred distinct values; the threshold bin of the top 16 bits holds most
+    groups, so the low-16-bit refinement and the tie order (lower group first, across blocks) decide. Buckets: 1,024
+    groups (one launch does refine / count / compact), 4,096 (4 blocks), 16,384 (16 blocks: slice zeroing)."""
+    gen = torch.Generator().manual_seed(6)
+    W, pool = weights(gen), make_pool(pages=257)
+    tbl = torch.arange(1, 257).view(1, 256)
+    ik = pool['ik'].view(257, 64, 10, 128)
+    ik[:, :, LAYER] = ik[1, 0, LAYER]
+    iks = pool['iks'].view(257, 64, 10)
+    u = torch.rand(257, 64, generator=gen)
+    vals = torch.rand(300, generator=gen) + 0.25
+    z = torch.zeros(257 * 64)
+    z[torch.randperm(257 * 64, generator=gen)[:100]] = 0.5
+    for name, s in (('equal', torch.full_like(u, 0.5)), ('0.5%', 0.5 * (1 + 0.005 * u)), ('1e-5', 0.5 * (1 + 1e-5 * u)),
+                    ('zero but 100', z.view(257, 64)),
+                    ('300 values', vals[torch.randint(0, 300, (257, 64), generator=gen)])):
+        iks[:, :, LAYER] = s
+        for P0, n, ng in (([16380], 1, 4096), ([16000], 3, 4096), ([9000], 1, 4096), ([4000], 2, 1024),
+                          ([65530], 1, 16384)):
+            if ng == 16384 and name not in ('equal', '0.5%'):
+                continue
+            P0 = torch.tensor(P0, dtype=torch.int32)
+            iq = torch.randn(n, 512, generator=gen).bfloat16()
+            cos, sin = torch.rand(n, 64, generator=gen), torch.rand(n, 64, generator=gen)
+            got = qsa.select(iq, cos, sin, W, pool, LAYER, tbl, P0, n, ng=ng)
+            want = qsa.select_ref(iq, cos, sin, W, pool, LAYER, tbl, P0, n, ng=ng)
+            assert torch.equal(got, want), (name, P0, n, (got != want).sum())
+            for t in qsa._scratch(torch.device('cpu'), 1)[:4]:  # the histograms are left zeroed
+                assert not t.any(), (name, ng)
