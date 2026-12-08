@@ -14,7 +14,8 @@ Scripts: `tests/gpu_profile.py`, `tests/gpu_window_a.py`, `tests/gpu_window_b.py
 |---|---|
 | 1 request, short context, HTTP, spec off | 277–282 |
 | 1 request after a 15k / 134k / 534k / 962k prompt, HTTP, spec off | 261 / 261–276 / 253 / 259 |
-| same with `min_tokens` (host-sampled: logits copied and sampled on the CPU, ~0.15 ms more per token) | 268–273 short, 235–246 at 267k–962k |
+| same with `min_tokens` (device-sampled since 12-09) | 281 short / 263 at 15k / 257 at 134k |
+| 962k prompt, another run, plain / `min_tokens` | 245 / 241 |
 | same, 12-08 (short / 2k / 15k / 134k / 534k / 962k) | 242–247 / 212 / 196 / 189 / 168 / 172 |
 | batch of 2 / 3 / 4 (aggregate, HTTP, 512 tokens each) | 389 / 512 / 608 |
 | 4 concurrent requests through the HTTP server (574 tokens incl. prefill) | 314 |
@@ -44,19 +45,22 @@ equals eager decode token for token.
 
 | prompt | spec off | spec on | tokens / verify step | drafts kept |
 |---|---|---|---|---|
-| code (320 tokens) | 255 tok/s | 487 tok/s (1.91x) | 4.78 | 71% |
-| prose (148 tokens) | 249 tok/s | 265 tok/s (1.06x) | 1.25 | 46% |
-| tools offered, `tool_choice` auto (65 tokens) | 249 tok/s | 287 tok/s (1.15x) | 1.55 | 69% |
-| json_schema, greedy (77 tokens) | 236 tok/s | 270 tok/s (1.15x) | 1.35 | 76% |
-| json_schema, seeded T 0.8 (82 tokens) | 230 tok/s | 227 tok/s (0.99x) | 1.15 | 62% |
-| forced tool call (56 tokens) | 260 tok/s | 288 tok/s (1.10x) | 1.44 | 85% |
-| presence_penalty 1.5, seeded T 0.7 (320 tokens) | 247 tok/s | 243 tok/s (0.99x) | 2.64 | 63% |
-| logprobs, top 3 (200 tokens) | 259 tok/s | 486 tok/s (1.88x) | 5.13 | 73% |
+| code (320 tokens) | 269 tok/s | 498 tok/s (1.85x) | 4.78 | 70% |
+| prose (148 tokens) | 272 tok/s | 273 tok/s (1.01x) | 1.07 | 35% |
+| tools offered, `tool_choice` auto (65 tokens) | 284 tok/s | 319 tok/s (1.12x) | 1.59 | 71% |
+| json_schema, greedy (77 tokens) | 273 tok/s | 292 tok/s (1.07x) | 1.35 | 79% |
+| json_schema, seeded T 0.8 (88 tokens) | 276 tok/s | 271 tok/s (0.98x) | 1.13 | 56% |
+| forced tool call (56 tokens) | 285 tok/s | 315 tok/s (1.10x) | 1.44 | 94% |
+| presence_penalty 1.5, seeded T 0.7 (320 tokens) | 228 tok/s | 251 tok/s (1.10x) | 2.64 | 62% |
+| logprobs, top 3 (200 tokens) | 289 tok/s | 543 tok/s (1.88x) | 5.13 | 74% |
 
-Measured 2026-12-08 ~18:10 ET after the 12-08 decode work, single short runs (expect a few percent of noise). Every row speculates,
-including grammar (json_schema, forced tool call), penalties, logit_bias, min_p, min_tokens and logprobs: each draft
-row gets the sampler state plain decoding would have at that position, and host-sampled requests learn their own round
-costs, so the gate backs off when drafting doesn't pay. Output is identical with speculation on and off (greedy, and
+Measured 2026-12-09 on the build with device sampling for grammar, logprobs and min_tokens (first run after a
+restart; single short runs, expect a few percent of noise: a repeat on the same server gave prose 0.95-0.96x, as the
+previous build also did, and presence 1.5 has ranged 0.96-1.10x). Every row speculates, including grammar (json_schema, forced tool
+call), penalties, logit_bias, min_p, min_tokens and logprobs: each draft row gets the sampler state plain decoding would
+have at that position (grammar rows the bitmask of their walked state, applied in the device sampler; the CPU still
+fills xgrammar's mask), and requests with grammar host work learn their own round costs, so the gate backs off when
+drafting doesn't pay. Output is identical with speculation on and off (greedy, and
 seeded sampling). The gate picks how many of the drafter's 7 drafts to
 verify (a stopping rule over widths 1..7) from learned costs, in plain steps (~3.7 ms): drafter 0.5, verify fit 0.9;
 samples taken while a CUDA graph was captured are not learned. It keeps speculation from being slower than plain
