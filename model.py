@@ -39,6 +39,7 @@ GRAPH = os.environ.get('QW_GRAPH', '1') != '0'  # 0: decode runs eager (debuggin
 TAPS = (20, 24, 28, 32, 36)  # DFlash2's taps: the attention input (after hc mix) of these layers (dflash2.TAP_LAYERS + 1)
 TAP_ROWS = 2048              # a prefill chunk hands the drafter only its last rows (dflash2.WIN)
 VMAX = 16                    # rows of one speculative verify: the anchor + up to 15 drafts (spec.COPY_K)
+LPK = 20                     # top logprobs a decode row returns (OpenAI's max top_logprobs; server.py checks it)
 # K/V of the last QW_KV_BF16_WINDOW positions before each query read from a per-sequence bf16 ring instead of the 4-bit
 # pool (torch path only; 0 = off). The ring holds window + one prefill chunk (QW_CHUNK) positions: ~20 KB per position.
 KV_WINDOW = int(os.environ.get('QW_KV_BF16_WINDOW', 0))
@@ -872,28 +873,32 @@ class Model:
 
 class Decoder:
     """Batched decode on the kernel path over the engine's S decode slots. A step feeds each row's token at its next
-    position and samples the next one on the device (kernels/sample.py: logit_bias, penalties, temperature, top-k,
-    top-p, min-p, seeded Gumbel noise); it is one CUDA graph per key (batch size B, indexer scan bucket ng, sort),
-    captured on first use. ng = the power of two >= every row's finished groups (512: no selection at all), so the
-    scan grows with the context instead of covering the whole pool. Graph inputs: one packed host buffer (pinned) ->
-    one H2D copy; outputs: static logits [S, V] and tokens [S]; all graphs share one memory pool (they never overlap).
+    position and samples the next one on the device (kernels/sample.py: logit_bias, penalties, the min_tokens ban, the
+    grammar bitmask, temperature, top-k, top-p, min-p, seeded Gumbel noise; logprobs too); it is one CUDA graph per
+    key (batch size B, indexer scan bucket ng, sort, ...), captured on first use. ng = the power of two >= every
+    row's finished groups (512: no selection at all), so the scan grows with the context instead of covering the
+    whole pool. Graph inputs: one packed host buffer (pinned) -> one H2D copy; outputs: static logits [S, V] and tokens
+    [S]; all graphs share one memory pool (they never overlap).
 
     The host step, and why it stays: the token embedding (1 GB) and the PLE table (20.5 GB) are host memory (§3.4,
     §14.1), so the rows a step feeds are gathered by the CPU once its token is known. The engine reads every token
     anyway (detokenize, stops, grammars), so a step is: replay -> one event sync -> read the B tokens -> hash their
     n-grams and gather their embedding + 16 PLE rows (CPU, tens of µs) -> one H2D copy -> next replay. The n-gram hash
-    runs on the host too (not ple.ngram in the graph): one path for graph-sampled and host-sampled tokens (grammar /
-    logprobs rows sample on the host from the logits). The pinned-memory GPU gather (§3.3) moves hash + gather into the
-    graph and removes the sync from the step's critical path.
-    Graph keys also carry whether any row uses penalties / logit_bias (else the counts and process pass are skipped)
-    and min-p (else no full-vocab max). Capture: capture_error_mode='thread_local' (inkgine 2026-11-23); a failed
-    capture runs that key eager (never a failed request). The capture warm-up runs the real step, so the rows' state
+    runs on the host too (not ple.ngram in the graph). Grammar rows: the host fills their xgrammar bitmasks (they need
+    the last token) into a pinned buffer that goes up with the step's inputs (a second H2D copy, only for those keys);
+    logprobs rows: log_softmax / top-LPK in the graph, read back with the tokens (same sync). The pinned-memory GPU
+    gather (§3.3) moves hash + gather into the graph and removes the sync from the step's critical path.
+    Graph keys also carry whether any row uses penalties / logit_bias (else the counts and process pass are skipped),
+    min-p (else no full-vocab max), the min_tokens ban, a grammar mask and logprobs. Capture:
+    capture_error_mode='thread_local' (inkgine 2026-11-23); a failed capture runs that key eager (never a failed
+    request). The capture warm-up runs the real step, so the rows' state
     is saved and restored around it."""
     FIELDS = dict(emb=((HID,), torch.bfloat16), pe=((HID,), torch.uint8), cos=((64,), torch.float32),
                   sin=((64,), torch.float32), P0=((), torch.int32), slots=((), torch.int32), top_k=((), torch.int32),
                   slots64=((), torch.int64), tok=((), torch.int64), seed=((), torch.int64), step=((), torch.int64),
                   temp=((), torch.float32), top_p=((), torch.float32), min_p=((), torch.float32),
-                  rep=((), torch.float32), freq=((), torch.float32), pres=((), torch.float32))
+                  rep=((), torch.float32), freq=((), torch.float32), pres=((), torch.float32),
+                  bsel=((), torch.int64))
 
     SEQ_FIELDS = ('P0', 'slots', 'slots64')  # one per sequence; the rest one per row (a verify has n rows, B = 1)
 
@@ -907,6 +912,12 @@ class Decoder:
         V = self.V = len(m.lm_head)
         self.bias, self.counts = torch.zeros(S, V, device=dev), torch.zeros(S, V, dtype=torch.int32, device=dev)
         self.seen = torch.zeros(R, V, dtype=torch.uint8, device=dev)  # repetition penalty: output tokens only
+        self.ban = torch.zeros(S, V, dtype=torch.uint8, device=dev)  # ids min_tokens holds off, per slot
+        self.bits_h = torch.zeros(R, -(-V // 32), dtype=torch.int32, pin_memory=cuda)  # rows' grammar bitmasks
+        self.bits_d = torch.zeros_like(self.bits_h, device=dev)
+        # logprobs per row: the sampled token's, then the top LPK ids (exact in fp32: < 2^24), then their values
+        self.lpo, self.lp_h = torch.zeros(R, 1 + 2 * LPK, device=dev), torch.zeros(R, 1 + 2 * LPK, pin_memory=cuda)
+        self.lps = None  # the last step's / verify's lpo rows (host lists), when its key had logprobs
         self.one = torch.ones(S, dtype=torch.int32, device=dev)
         self.lg, self.tok = torch.empty(R, V, device=dev), torch.zeros(R, dtype=torch.long, device=dev)
         self.tok_h = torch.zeros(R, dtype=torch.long, pin_memory=cuda)
@@ -931,37 +942,58 @@ class Decoder:
         self.graphs, self.gpool, self.graph = {}, None, GRAPH and cuda
         self.ev = torch.cuda.Event() if cuda else None
 
-    def load(self, k, seq, bias=None):
+    def load(self, k, seq, bias=None, ban=None):
         """Slot k takes over sequence seq (state and page table copied in); sampler counts reset; bias = logit_bias
-        as (ids, values) for device sampling, else none. -> the slot's Seq."""
+        as (ids, values), else none; ban: the ids min_tokens holds off (a row bans them while its sampler's mt > 0).
+        -> the slot's Seq."""
         s = self.seqs[k]
         s.load(seq)
         self.counts[k].zero_()
         self.bias[k].zero_()
+        self.ban[k].zero_()
         self.has_bias.discard(k)
         if bias is not None:
             self.bias[k].index_add_(0, bias[0].to(self.m.dev), bias[1].to(self.m.dev))
             self.has_bias.add(k)
+        if ban:
+            self.ban[k][torch.tensor(ban, device=self.m.dev)] = 1
         return s
 
-    def step(self, rows):
+    @staticmethod
+    def _sp(sp):
+        """Sampler tuple with its optional tail (mt, lp) = (0, None) filled in."""
+        return tuple(sp) + (0, None)[len(sp) - 8:]
+
+    def _put_bits(self, bits):
+        """Rows' grammar bitmasks (int32 [V / 32] each; None: unmasked) into the pinned buffer -> any row masked."""
+        if bits is None or all(b is None for b in bits):
+            return False
+        for i, b in enumerate(bits):
+            self.bits_h[i].fill_(-1) if b is None else self.bits_h[i].copy_(b)
+        return True
+
+    def step(self, rows, bits=None):
         """rows: [(slot, token fed, sampler)], sampler = (temperature, top_p, top_k, min_p, repetition, frequency,
-        presence, seed); temperature <= 0: greedy. -> (logits [B, V] (static, valid until the next step; with the
-        sampler's bias / penalties applied in place, so pass neutral ones for rows sampled on the host), sampled
-        tokens: B host ints). Advances the slots' pos / rpos / ple. The host buffer is written through numpy views
+        presence, seed[, mt, lp]); temperature <= 0: greedy; mt > 0: the slot's ban applies (min_tokens not reached);
+        lp not None: the row's logprobs go to self.lps (log_softmax of the processed + masked row, before temperature:
+        [sampled token's, top LPK ids, their values]). bits: per row its grammar bitmask or None. -> (logits [B, V]
+        (static, valid until the next step; bias / penalties / ban / mask applied in place), sampled tokens: B host
+        ints). Advances the slots' pos / rpos / ple. The host buffer is written through numpy views
         (a torch setitem costs ~1 us, numpy's ~0.1: this prep is on every step's critical path)."""
         m, N, B = self.m, self.hn, len(rows)
-        need, sort, pen, minp, r16 = 0, False, False, False, []
+        need, sort, pen, minp, ban, lpf, r16 = 0, False, False, False, False, False, []
         for i, (k, t, sp) in enumerate(rows):
             s = self.seqs[k]
             r, s.ple = ngram_rows([t], s.ple, *m.ple_hash)
             r16.append(r.numpy())
             N['emb'][i] = self.emb_np[t]
-            temp, top_p, top_k, min_p, rep, freq, pres, seed = sp
+            temp, top_p, top_k, min_p, rep, freq, pres, seed, mt, lp = self._sp(sp)
             for n, v in (('P0', s.pos), ('slots', k), ('slots64', k), ('tok', t), ('step', s.pos + 1),
                          ('seed', seed & 0x7FFFFFFFFFFFFFFF), ('temp', temp), ('top_p', top_p), ('top_k', top_k),
-                         ('min_p', min_p), ('rep', rep), ('freq', freq), ('pres', pres)):
+                         ('min_p', min_p), ('rep', rep), ('freq', freq), ('pres', pres), ('bsel', k if mt > 0 else -1)):
                 N[n][i] = v
+            ban |= mt > 0
+            lpf |= lp is not None
             N['cos'][i], N['sin'][i] = self._cos_sin(s.rpos)
             sort |= temp > 0 and (0 < top_k < self.V or top_p < 1)
             # penalties / bias: a request without them never reads its counts, so a batch with none skips them
@@ -969,7 +1001,8 @@ class Decoder:
             minp |= temp > 0 and min_p > 0
             need = max(need, s.pos + 1)
         N['pe'][:B] = m.ple_table.gather(np.concatenate(r16).reshape(-1)).reshape(B, -1)
-        self._launch((B, self._ng(need), sort, pen, minp), B)
+        mask = self._put_bits(bits)
+        self._launch((B, self._ng(need), sort, pen, minp, ban, mask, lpf), B, mask, lpf)
         for k, _, _ in rows:
             self.seqs[k].pos += 1
             self.seqs[k].rpos += 1
@@ -989,20 +1022,22 @@ class Decoder:
                                                                    .expand(3, self.CS))]
         return c[0][o], c[1][o]
 
-    def verify(self, k, toks, sp):
+    def verify(self, k, toks, sp, bits=None):
         """Speculative verify (ARCHITECTURE §5) of toks = [anchor] + drafts in slot k: every row's logits and the
         device sampler's token for it (row i drawn as plain decoding would at position pos + i, same seed and step), and
         the rows' drafter taps. K/V rows are written (by position: rejected ones are overwritten later); the recurrent
         state, histories and positions are untouched until commit(). sp: step()'s sampler tuple; with penalties row i
         counts the slot's tokens + toks[:i + 1] (what step() would have counted there; the slot's counts are untouched
-        until commit(count=True)). -> (logits [n, V], n host ints, taps [n, 5, 2048])."""
+        until commit(count=True)); row i bans the slot's ban ids while i < mt (sp's min_tokens count); bits: per row its
+        grammar bitmask or None; logprobs (sp's lp) as step(). -> (logits [n, V], n host ints, taps [n, 5, 2048])."""
         m, H, s, n = self.m, self.h, self.seqs[k], len(toks)
         assert 1 < n <= VMAX
         r16, _ = ngram_rows(toks, s.ple, *m.ple_hash)
         H['pe'][:n] = torch.from_numpy(m.ple_table.gather(r16.flatten().numpy())).view(n, -1)
         H['emb'][:n] = m.embed_w[torch.tensor(toks)]
-        temp, top_p, top_k, min_p, rep, freq, pres, seed = sp
+        temp, top_p, top_k, min_p, rep, freq, pres, seed, mt, lp = self._sp(sp)
         H['P0'][0], H['slots'][0], H['slots64'][0] = s.pos, k, k
+        H['bsel'][:n] = torch.tensor([k if i < mt else -1 for i in range(n)])
         for name, v in (('temp', temp), ('top_p', top_p), ('top_k', top_k), ('min_p', min_p), ('rep', rep),
                         ('freq', freq), ('pres', pres), ('seed', seed & 0x7FFFFFFFFFFFFFFF)):
             H[name][:n] = v
@@ -1012,7 +1047,9 @@ class Decoder:
             self.hn['cos'][i], self.hn['sin'][i] = self._cos_sin(s.rpos + i)
         sort = temp > 0 and (0 < top_k < self.V or top_p < 1)
         pen = rep != 1 or freq != 0 or pres != 0 or k in self.has_bias
-        self._launch(('v', n, self._ng(s.pos + n), sort, pen, temp > 0 and min_p > 0), n)
+        mask = self._put_bits(bits)
+        self._launch(('v', n, self._ng(s.pos + n), sort, pen, temp > 0 and min_p > 0, mt > 0, mask, lp is not None), n,
+                     mask, lp is not None)
         return self.lg[:n], self.tok_h[:n].tolist(), self.taps[:n]
 
     def commit(self, k, toks, a, count=False):
@@ -1055,10 +1092,12 @@ class Decoder:
         top, need = self.m.K.qsa.TOPK, end // GROUP
         return top if need <= top else min(1 << (need - 1).bit_length(), self.tbl.shape[1] * (PAGE // GROUP))
 
-    def _launch(self, key, rows):
-        """The host buffer to the device, the key's graph (captured on first use) or eager body, then the one host
-        sync: the rows' sampled tokens."""
+    def _launch(self, key, rows, mask=False, lp=False):
+        """The host buffer (+ the grammar bitmasks) to the device, the key's graph (captured on first use) or eager
+        body, then the one host sync: the rows' sampled tokens (+ logprobs)."""
         self.db.copy_(self.hb, non_blocking=True)
+        if mask:
+            self.bits_d[:rows].copy_(self.bits_h[:rows], non_blocking=True)
         if self.graph and key not in self.graphs:
             self.graphs[key] = self._capture(key)
         g = self.graphs.get(key) if self.graph else None
@@ -1067,19 +1106,22 @@ class Decoder:
         else:
             g.replay()
         self.tok_h[:rows].copy_(self.tok[:rows], non_blocking=True)
+        if lp:
+            self.lp_h[:rows].copy_(self.lpo[:rows], non_blocking=True)
         if self.ev is not None:
             self.ev.record()
             self.ev.synchronize()
+        self.lps = self.lp_h[:rows].tolist() if lp else None
 
     def _run(self, key):
         if key[0] == 'c':
             self._commit_body(key[1])
         elif key[0] == 'v':
-            self._body(1, key[2], key[3], key[4], key[5], n=key[1], verify=True)
+            self._body(1, *key[2:], n=key[1], verify=True)
         else:
             self._body(*key)
 
-    def _body(self, B, ng, sort, pen, minp, n=1, verify=False):
+    def _body(self, B, ng, sort, pen, minp, ban=False, mask=False, lp=False, n=1, verify=False):
         rows = B * n
         K, st = self.m.K, self.state
         d = {f: v[:B if f in self.SEQ_FIELDS else rows] for f, v in self.d.items()}
@@ -1089,18 +1131,30 @@ class Decoder:
                             B=B, n=n, decode=True, ng=ng, one=self.one[:B], verify=verify, rec=self.rec,
                             taps=self.taps[:rows])
         lg = self.m._k_core(v, d['emb'], d['pe'], d['cos'], d['sin'], last=False, out=self.lg[:rows])
+        self._sample(d, sl, rows, B, sort, pen, minp, ban, mask, lp, verify)
+
+    def _sample(self, d, sl, rows, B, sort, pen, minp, ban, mask, lp, verify):
+        """_body's sampler over self.lg[:rows] (in place): process, sample, logprobs."""
+        K, lg = self.m.K, self.lg[:rows]
+        pk = dict(ban=self.ban, bsel=d['bsel']) if ban else {}
+        if mask:
+            pk['bits'] = self.bits_d[:rows]
         if pen and verify:  # row i counts the slot's tokens + the fed toks[:i + 1]; the slot's counts wait for commit
             cnt = torch.zeros(rows, self.V, dtype=torch.int32, device=lg.device)
             cnt.scatter_(1, d['tok'][:, None], 1)
             cnt = cnt.cumsum(0, dtype=torch.int32) + self.counts.index_select(0, sl)
             K.sample.process(lg, self.bias.index_select(0, sl).expand(rows, -1).contiguous(), cnt, self.seen[:rows],
-                             d['rep'], d['freq'], d['pres'])
+                             d['rep'], d['freq'], d['pres'], **pk)
         elif pen:
             self.counts.view(-1).scatter_add_(0, sl * self.V + d['tok'], self.one[:B])  # the fed token is an output
             K.sample.process(lg, self.bias.index_select(0, sl), self.counts.index_select(0, sl), self.seen[:B],
-                             d['rep'], d['freq'], d['pres'])
+                             d['rep'], d['freq'], d['pres'], **pk)
+        elif pk:
+            K.sample.process(lg, **pk)
         K.sample.sample(lg, d['temp'], d['top_p'], d['top_k'], d['min_p'], d['seed'], d['step'], sort, minp,
                         out=self.tok[:rows])
+        if lp:  # as Engine._draw: the processed + masked row, before temperature / top-k / top-p / min-p
+            K.sample.logprobs(lg, self.tok[:rows], LPK, out=self.lpo[:rows])
 
     def _capture(self, key):
         """CUDA graph of the key's body, or None (that key runs eager). The step's inputs are already on the device."""

@@ -130,7 +130,7 @@ def main():
     print(f'2 batch of 2 == each row alone (logits bit-identical, same tokens incl. the sampled row): {same}; '
           f'sampled tokens {[t[1] for t in toks]}', flush=True)
 
-    # 3. engine glue: a device-sampled and a host-sampled (logprobs) greedy request through to_decode / decode_step
+    # 3. engine glue: a plain and a logprobs greedy request through to_decode / decode_step (both device-sampled)
     e = engine.Engine.__new__(engine.Engine)
     e.dev, e.model, e.dec, e.tok, e.ooms, e.spec = m_k.dev, m_k, model.Decoder(m_k, 2), chat.Tok(MODEL_DIR), 0, None
     reqs = []
@@ -141,20 +141,22 @@ def main():
         e.to_decode(r, i)
         reqs.append(r)
     want_t = [int(r.out[0]) for r in reqs]
-    seen = []
+    seen, lps = [], []
     orig = e.dec.step
 
-    def spy(rows):
-        lg, tk = orig(rows)
+    def spy(rows, bits=None):
+        lg, tk = orig(rows, bits)
         seen.append(lg.argmax(-1).tolist())
+        lps.append(e.dec.lps)  # (the logprobs request is the last row: its top-1 id is its greedy token)
         return lg, tk
     e.dec.step = spy
     while not all(r.done for r in reqs):
         e.decode_step([r for r in reqs if not r.done])
     glue = all(r.err is None for r in reqs) and [r.out[1:] for r in reqs] == [list(c) for c in zip(*seen)] and \
-        want_t == [int(seqs[k, True][2][-1].argmax()) for k in CUTS] and reqs[0].on_host is False and reqs[1].on_host
+        want_t == [int(seqs[k, True][2][-1].argmax()) for k in CUTS] and \
+        any(lps) and all(lp is None or int(lp[-1][1]) == s[-1] for lp, s in zip(lps, seen))
     ok &= glue
-    print(f'3 engine decode glue (device-sampled + host-sampled rows, greedy == argmax): {glue}; outputs '
+    print(f'3 engine decode glue (plain + logprobs rows, greedy == argmax == top-1 logprob): {glue}; outputs '
           f'{[r.out for r in reqs]}', flush=True)
     print('ALL OK' if ok else 'FAILED')
     sys.exit(0 if ok else 1)

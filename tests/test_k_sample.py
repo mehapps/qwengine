@@ -38,8 +38,12 @@ def test_process_formulas():
     hit = (seen != 0) | (counts > 0)
     want = torch.where(hit, torch.where(want > 0, want / rep[:, None], want * rep[:, None]), want)
     want = want - freq[:, None] * counts - pres[:, None] * (counts > 0)
+    ban = (torch.rand(2, V) < 0.01).to(torch.uint8)  # per slot; rows 0, 2 use slots 1, 0, row 1 none (-1)
+    bsel = torch.tensor([1, -1, 0])
+    want[0] = want[0].masked_fill(ban[1] != 0, float('-inf'))
+    want[2] = want[2].masked_fill(ban[0] != 0, float('-inf'))
     want = want.masked_fill(~allowed, float('-inf'))
-    got = sample.process(x.clone(), bias, counts, seen, rep, freq, pres, bits_of(allowed))
+    got = sample.process(x.clone(), bias, counts, seen, rep, freq, pres, bits_of(allowed), ban, bsel)
     assert torch.equal(got.isinf(), want.isinf()) and torch.allclose(got[~got.isinf()], want[~want.isinf()])
     assert torch.equal(sample.process(x.clone()), x)
 
@@ -154,3 +158,26 @@ def test_noise_never_infinite():
         t, tp, tk, mp, sd, st = params(1, seed=seed)
         st[:] = step
         assert sample.sample(x, t, tp, tk, mp, sd, st, sort=False).item() == 0, (step, j)
+
+
+def test_logprobs():
+    """log_softmax of the token and the top K vs torch (values within fp32 rounding: the sum's order differs); ties
+    (here -inf, a grammar-masked row) by lowest id."""
+    torch.manual_seed(4)
+    B, V, K = 3, 9000, 20
+    x = torch.randn(B, V) * 4
+    x[1, 50:] = -float('inf')  # 50 finite
+    x[2, 10:] = -float('inf')  # 10 finite: the rest of the top are -inf ties
+    x[0, 7] = x[0, 4000] = 30.0  # a finite tie across blocks
+    tok = torch.tensor([4000, 3, 9])
+    got = sample.logprobs(x, tok, K)
+    ls = torch.log_softmax(x, -1)
+    want_lp = ls.gather(1, tok[:, None])[:, 0]
+    assert torch.allclose(got[:, 0], want_lp, rtol=1e-6, atol=1e-6)
+    order = torch.sort(-ls, stable=True).indices[:, :K]  # by value, ties by lowest id
+    assert torch.equal(got[:, 1:K + 1].long(), order), got[:, 1:K + 1]
+    want_v = ls.gather(1, order)
+    fin = want_v.isfinite()
+    assert torch.equal(got[:, K + 1:].isfinite(), fin)
+    assert torch.allclose(got[:, K + 1:][fin], want_v[fin], rtol=1e-6, atol=1e-6)
+    assert got[0, 1] == 7 and got[0, 2] == 4000

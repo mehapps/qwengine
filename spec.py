@@ -388,10 +388,10 @@ class Runner:
     (DFlash2 or a prompt / `prediction` copy), one verify forward over anchor + drafts, settle() against the target's
     own sample of each row (the output equals plain decoding token for token, greedy or seeded), then the accepted rows
     are committed. Each row is sampled by the sampler plain decoding uses, in the state it would have there: the device
-    sampler (penalty counts + the drafts before the row, logit_bias, min_p: Decoder.verify), or for host-sampled
-    requests (grammar, logprobs, min_tokens) Engine.take_rows, with the grammar walked along the drafts (grammar.walk;
-    drafts cut at the first token it refuses). Batches of 2+ run the plain step, whose rows still extend the drafters'
-    context."""
+    sampler (Decoder.verify: penalty counts + the drafts before the row, logit_bias, min_p, the min_tokens ban while
+    the row is short of it, logprobs, and the grammar bitmask of the row's state, from the grammar walked along the
+    drafts: grammar.walk, drafts cut at the first token it refuses), or on the torch path Engine.take_rows. Batches of
+    2+ run the plain step, whose rows still extend the drafters' context."""
 
     def __init__(self, eng):
         import dflash2
@@ -402,7 +402,7 @@ class Runner:
         self.df = dflash2.DFlash2(head, m.embed_w, device=m.dev)
         self.n = dict(rounds=0, drafted=0, kept=0, plain=0, tokens=0)  # /metrics: qwengine_spec_*_total
         self.t_plain = None  # EMA wall time of a lone plain step (kernel path): the unit of cost()
-        # host-sampled requests (grammar / logprobs / min_tokens) per kind (grammar?, logprobs?, sampled?): EMA wall
+        # requests with host work per row (r.on_host: grammar masks) per kind (grammar?, logprobs?, sampled?): EMA wall
         # times of their own plain step, drafter round and per-row host work of a verify (_hcost; kept out of cost())
         self.host = {}
         self.sync = torch.cuda.synchronize if m.dev.type == 'cuda' else (lambda: None)
@@ -470,7 +470,7 @@ class Runner:
             r = reqs[0]
             seed, pos = r.seed & 0x7FFFFFFFFFFFFFFF, r.seq.pos  # the device sampler's noise at each draft position
             noise = (seed, pos + 1) if r.temperature and r.temperature > 0 else None  # draft row j: gumbel at pos+1+j
-            if noise and r.on_host:  # host rows draw with engine.pos_noise: Exp(1) E, i.e. Gumbel rows -log E
+            if noise and eng.dec is None:  # torch path rows draw with engine.pos_noise: Exp(1) E, Gumbel rows -log E
                 import engine
                 n0, V = len(r.ids) + len(r.out), len(eng.model.lm_head)
                 noise = lambda k: -torch.stack([engine.pos_noise(r.seed, n0 + i, V, eng.dev)  # noqa: E731
@@ -505,15 +505,20 @@ class Runner:
         toks, infos, rows = [r.out[-1]] + d, None, g or (None, None)
         if eng.dec is not None:
             c0, t0 = self._caps(eng), time.perf_counter()
-            lg, sampled, taps = eng.dec.verify(r.slot, toks, eng.sampler(r))
-            if r.on_host:
+            bits = None
+            if r.cons is not None:  # each row's mask in its walked state (DEAD: unmasked, never emitted)
+                import engine
                 try:
-                    sampled, infos = eng.take_rows(r, lg, d, *rows)
+                    bits = [None if st == grammar.DEAD else rows[1][j] if st is None else engine.row_bits(r.cons, st)
+                            for j, st in enumerate(rows[0])]
                 except Exception as e:
                     return eng._fail_one(r, e)
+            _, sampled, taps = eng.dec.verify(r.slot, toks, eng.sampler(r), bits)
+            if r.lp is not None:
+                infos = [eng.lp_info(r, eng.dec.lps, i) for i in range(len(toks))]
             out = settle(d, sampled)
             # (device penalties count the fed tokens: the committed rows join the slot's counts)
-            eng.dec.commit(r.slot, toks, len(out), count=r.pen is not None and not r.on_host)
+            eng.dec.commit(r.slot, toks, len(out), count=r.pen is not None)
             r.sp.commit(taps, d, out)
             self.sync()  # (one sync per round, so commit's GPU time is measured with it)
             if self._caps(eng) == c0:  # (host-sampled rounds: their own cost model, the shared one stays the device's)

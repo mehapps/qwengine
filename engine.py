@@ -29,9 +29,12 @@ prompt once from its best restore point, then OutOfMemory (503); a decode OOM fr
 Speculative decoding (phase 4) plugs in at decode_step: with eng.spec set, spec.step(eng, reqs) runs the step instead
 (drafts, one verify forward, then accept() feeds each request's accepted tokens).
 Sampled tokens depend only on (seed, position): on the host through Exp(1) noise (pos_noise), on the device through
-sample.py's counter-hash Gumbel noise. Either way a seeded request is reproducible however it was scheduled.
+sample.py's counter-hash Gumbel noise. Either way a seeded request is reproducible however it was scheduled. The kernel
+path samples every decode row on the device (grammar bitmasks, min_tokens ban and logprobs included); the host
+(_take) samples each request's first token and every token on the torch path.
 """
 import base64
+import functools
 import hashlib
 import math
 import mmap
@@ -41,6 +44,7 @@ import time
 import urllib.request
 from types import SimpleNamespace
 
+import numpy as np
 import torch
 
 import chat
@@ -118,6 +122,30 @@ def pos_noise(seed, pos, V, dev):
     return torch.empty(V, device=dev).exponential_(generator=gen).clamp_(min=torch.finfo(torch.float32).tiny)
 
 
+def row_bits(c, s=None):
+    """Constraint c's next-token bitmask (int32 [VOCAB / 32], host; xgrammar's layout) in state s (default its own),
+    allowing what its mask() leaves finite; None: no mask ('free'). 'json': the current matcher's fill (a verify row
+    walk() recorded passes its bits row instead)."""
+    s = c.state if s is None else s
+    if s == 'json':
+        c.m.fill_next_token_bitmask(c.bits)
+        return c.bits[0]
+    if s == 'free':
+        return None
+    if s == 'start':
+        return _const_bits(keep=(chat.TOOL_O,))
+    if isinstance(c, grammar.ToolCall) and c._thought(s):
+        return _const_bits(keep=(chat.THINK_C,))
+    return _const_bits(ban=(*chat.EOS, chat.TOOL_O))  # thinking before a forced call / a JSON reply
+
+
+@functools.lru_cache
+def _const_bits(keep=None, ban=()):
+    a = np.zeros(grammar.VOCAB, bool) if keep else np.ones(grammar.VOCAB, bool)
+    a[list(keep or ())], a[list(ban)] = True, False
+    return torch.from_numpy(np.packbits(a, bitorder='little').view(np.int32).copy())  # bit j of word w: token 32w + j
+
+
 class Request:
     """One generation, driven by server.Scheduler through the Engine steps (or by Engine.generate). emit(kind, value)
     gets ('delta', (reasoning | content, text[, logprob entries])) and ('delta', (call_*, ...)); the scheduler adds
@@ -147,7 +175,7 @@ class Request:
         self.bias = None if not logit_bias else (torch.tensor(list(logit_bias)),
                                                  torch.tensor(list(logit_bias.values()), dtype=torch.float))
         self.min_p, self.min_tokens, self.stop_ids, self.one_call = min_p, min_tokens, set(stop_ids or ()), one_call
-        self.on_host = self.cons is not None or logprobs is not None or min_tokens > 0  # sampled by _take, not the GPU
+        self.on_host = self.cons is not None  # host work per decode step (the grammar's next-token mask): spec cost
         self.ban = list(chat.EOS) + sorted(self.stop_ids)  # held off until min_tokens
         self.out, self.n_reason, self.err = [], 0, None
         self.seq = self.tbl = self.slot = self.feats = self.logits = None
@@ -486,7 +514,7 @@ class Engine:
         r.solo = False
         try:
             if self.dec is not None:
-                s = self.dec.load(slot, r.seq, None if r.on_host else r.bias)
+                s = self.dec.load(slot, r.seq, r.bias, r.ban if r.min_tokens > 0 else None)
             else:
                 s = self.slot_seq[slot]
                 if s is None:
@@ -537,28 +565,40 @@ class Engine:
         m.post(s, 1, pos3, ple)
         return lg
 
-    NEUTRAL = (0.0, 1.0, 0, 0.0, 1.0, 0.0, 0.0, 0)  # device sampler of an on_host row: logits left as they are
-
     def sampler(self, r):
-        """r's device sampler tuple (Decoder.step)."""
-        if r.on_host:
-            return self.NEUTRAL
+        """r's device sampler tuple (Decoder.step / verify): mt = output tokens still under the min_tokens ban."""
         pres, freq, rep = r.pen or (0.0, 0.0, 1.0)
         return (float(r.temperature or 0), 1.0 if r.top_p is None else float(r.top_p), int(r.top_k or 0),
-                float(r.min_p or 0), float(rep), float(freq), float(pres), r.seed)
+                float(r.min_p or 0), float(rep), float(freq), float(pres), r.seed, r.min_tokens - len(r.out), r.lp)
 
     def _step_k(self, reqs):
-        """Kernel path: one batched step; device-sampled tokens are fed, on_host rows go through _take."""
-        lg, toks = self.dec.step([(r.slot, r.out[-1], self.sampler(r)) for r in reqs])
-        for r, t in zip(reqs, toks):
-            if not r.on_host:
-                try:
-                    self._feed(r, t)
-                except Exception as e:
-                    self._fail_one(r, e)
-        host = [i for i, r in enumerate(reqs) if r.on_host]
-        if host:
-            self._take([reqs[i] for i in host], lg[host])
+        """Kernel path: one batched step, every row sampled on the device (grammar rows with the bitmask their state
+        allows now), then the grammars advance and the tokens are fed."""
+        bits = []
+        for r in reqs:
+            try:
+                bits.append(None if r.cons is None else row_bits(r.cons))
+            except Exception as e:  # (as a mask failure in _take: only this request fails; its row still runs)
+                bits.append(None)
+                self._fail_one(r, e)
+        _, toks = self.dec.step([(r.slot, r.out[-1], self.sampler(r)) for r in reqs], bits)
+        for i, (r, t) in enumerate(zip(reqs, toks)):
+            if r.done:
+                continue
+            try:
+                if r.cons is not None:
+                    r.cons.accept(t)
+                self._feed(r, t, self.lp_info(r, self.dec.lps, i))
+            except Exception as e:
+                self._fail_one(r, e)
+
+    @staticmethod
+    def lp_info(r, lps, i):
+        """Row i of Decoder.lps -> r's logprob info (logprob, top [(id, logprob)]) as _info gives, or None."""
+        if r.lp is None:
+            return None
+        h, K = lps[i], model.LPK
+        return h[0], [(int(h[1 + j]), h[1 + K + j]) for j in range(r.lp)]
 
     def _decode_oom(self, e):
         self.ooms += 1
@@ -637,9 +677,10 @@ class Engine:
         return out
 
     def take_rows(self, r, lg, d, rows=None, bits=None):
-        """Speculative verify rows on the host: lg [len(d) + 1, V] raw logits of anchor + drafts d; row j sampled
-        exactly as _take would after r had emitted d[:j] (penalty counts and min_tokens over r.out + d[:j], the grammar state
-        walk() recorded in rows / bits, logprobs, min_p, the noise of that position). -> (tokens, infos); a DEAD row's
+        """Speculative verify rows on the host (torch path; the kernel path samples them in Decoder.verify): lg
+        [len(d) + 1, V] raw logits of anchor + drafts d; row j sampled exactly as _take would after r had emitted
+        d[:j] (penalty counts and min_tokens over r.out + d[:j], the grammar state walk() recorded in rows / bits,
+        logprobs, min_p, the noise of that position). -> (tokens, infos); a DEAD row's
         token is -1 (never emitted: r is done before it)."""
         lg = lg.float()
         for j in range(len(d) + 1):
@@ -751,6 +792,16 @@ class Engine:
                     toks = [1000 + i for i in range(n)]
                     self.dec.verify(0, toks, sp)
                     self.dec.commit(0, toks, 1)
+            # min_tokens ban / grammar mask / logprobs / mask + logprobs variants of the step and every verify width,
+            # greedy and sampled (each a graph of its own: ~70 ms to capture, more than a short json reply decodes in)
+            ones = torch.full((self.dec.bits_h.shape[1],), -1, dtype=torch.int32)
+            for g in ((0.0, 1.0, 0, 0.0, 1.0, 0.0, 0.0, 0), (0.7, 0.9, 0, 0.0, 1.0, 0.0, 0.0, 0)):
+                for tail, masked in (((8, None), False), ((0, None), True), ((0, 5), False), ((0, 5), True)):
+                    self.dec.step([(0, 1000, g + tail)], [ones] if masked else None)
+                    for n in range(2, model.VMAX + 1):
+                        toks = [1000 + i for i in range(n)]
+                        self.dec.verify(0, toks, g + tail, [ones] * n if masked else None)
+                        self.dec.commit(0, toks, 1)
             self.finish(r)
             df = self.spec.df  # the drafter round's CUDA graphs (greedy, sampled)
             if df.graph:
