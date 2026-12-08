@@ -12,17 +12,17 @@ Scripts: `tests/gpu_profile.py`, `tests/gpu_window_a.py`, `tests/gpu_window_b.py
 
 | case | tok/s |
 |---|---|
-| 1 request, short context, HTTP, spec off | 268–273 |
-| 1 request after a 2k / 3k / 15k / 32k / 66k prompt, HTTP, spec off | 253 / 257 / 251–258 / 265 / 251 |
-| 1 request after a 134k / 267k / 534k / 962k prompt, HTTP, spec off | 261 / 246 / 235 / 244 |
+| 1 request, short context, HTTP, spec off | 277–282 |
+| 1 request after a 15k / 134k / 534k / 962k prompt, HTTP, spec off | 261 / 261–276 / 253 / 259 |
+| same with `min_tokens` (host-sampled: logits copied and sampled on the CPU, ~0.15 ms more per token) | 268–273 short, 235–246 at 267k–962k |
 | same, 12-08 (short / 2k / 15k / 134k / 534k / 962k) | 242–247 / 212 / 196 / 189 / 168 / 172 |
 | batch of 2 / 3 / 4 (aggregate, HTTP, 512 tokens each) | 389 / 512 / 608 |
 | 4 concurrent requests through the HTTP server (574 tokens incl. prefill) | 314 |
 | batch and concurrent rows before the 12-08 decode work | 211–213 / 173 / 331, 409, 478 / 257 |
 | before the 12-05 kernel work (engine level): 1 request short / after 128k / batch 2, 3, 4 / 4 concurrent HTTP | 120.6 / 107.2 / 205 / 276 / 329 / 174 |
 
-The 2026-12-09 rows (single runs, ~±4% noise; tests/gpu_decode_http.py's long-prompt shape, 384 tokens) come from
-three changes: the PLE table is read into the page cache at startup (the model load evicts it, and every cold n-gram
+The 2026-12-09 rows (single runs, ~±4% noise; random-word prompts as in tests/gpu_decode_http.py, 384 tokens, measured after
+the PLE table is warm) come from three changes: the PLE table is read into the page cache at startup (the model load evicts it, and every cold n-gram
 row cost a decode step ~0.5 ms: the same request ran at 235 tok/s cold vs 271 warm); the indexer's top-512 selection is
 fused Triton kernels instead of torch topk + sort (at 128k: ~1.08 -> ~0.22 ms of GPU per step, 1,057 -> 587 kernels;
 bit-identical selection, cost bounded for any score distribution); and a faster hyper-connection mix at T = 1
