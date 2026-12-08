@@ -200,6 +200,7 @@ class Engine:
             else None
         if self.dev.type == 'cuda':  # (the torch path on CPU computes from the mapped weights)
             drop_host_pages(self.model.ck)
+            self.model.ple_table.warm()
         grammar.compiler(self.tok)       # build the xgrammar vocab once at startup
 
     # ------------------------------------------------------------------ prefix cache: park / restore / snapshots

@@ -30,6 +30,7 @@ API
 import json
 import mmap
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -137,6 +138,17 @@ class Table:
 
     def prefetch(self, rows):
         self.bg.submit(self.gather, rows)
+
+    def warm(self):
+        """Read the whole table into the page cache in the background (after startup, which evicts it): a cold row
+        costs a decode step ~0.5 ms, and new text keeps hitting cold rows (measured 235 vs 271 tok/s)."""
+        def run():  # (a plain read: POSIX_FADV_WILLNEED over the whole range was a no-op here; ~40 s for 20.5 GB)
+            buf = memoryview(bytearray(16 << 20))
+            for s, fd in enumerate(self.fd):
+                a, n = self.base[s], self.shards[s].nbytes
+                for off in range(a, a + n, len(buf)):
+                    os.preadv(fd, [buf[:min(len(buf), a + n - off)]], off)
+        threading.Thread(target=run, name='ple-warm', daemon=True).start()
 
 
 def fetch(table, rows):
