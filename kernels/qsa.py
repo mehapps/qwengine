@@ -303,12 +303,13 @@ def _hist_add(ptr, key, ok):
 
 @triton.jit
 def _scan_kernel(iq_ptr, si, cos_ptr, sin_ptr, qw_ptr, ikp_ptr, iks_ptr, layer, tbl_ptr, tw, trow_ptr, p0_ptr, sb_ptr,
-                 hc_ptr, hf_ptr, n, NG, NR: tl.constexpr, BG: tl.constexpr, IKB: tl.constexpr):
+                 hc_ptr, hf_ptr, n, NG, NR: tl.constexpr, NV: tl.constexpr, BG: tl.constexpr, IKB: tl.constexpr):
     """select's fused path, program (BG groups, sequence b; n <= NR rows, NR >= 4): _score_kernel's
     scores as int32 bits sb [B * n, NG] (finished groups only; programs past every row's finished groups exit early)
     plus each row's histograms of bits >> 24 (hc [rows, 128]) and bits >> 16 (hf [rows, 32768]), atomically (zero on
     entry; _compact_kernel zeroes them again). One MMA for all heads: q row m = head m // NR of query row m % NR; the
-    heads' ReLUs are then summed in _score_kernel's order (bit-identical scores)."""
+    heads' ReLUs are then summed in _score_kernel's order (bit-identical scores). NV (power of two >= n): the rows
+    histogrammed."""
     b = tl.program_id(1)
     t = tl.arange(0, NR)
     tm = t < n
@@ -341,14 +342,17 @@ def _scan_kernel(iq_ptr, si, cos_ptr, sin_ptr, qw_ptr, ikp_ptr, iks_ptr, layer, 
         bits = score.to(tl.int32, bitcast=True)
         fin = tm[:, None] & (g[None, :] < done[:, None])
         tl.store(sb_ptr + r[:, None].to(tl.int64) * NG + g[None, :], bits, mask=fin)
-        ok = fin & (bits >= 0)  # (-0.0: never picked, as the int64 keys drop it)
-        _hist_add(hf_ptr + b * n * 32768, tl.reshape(t[:, None] * 32768 + (bits >> 16), [NR * BG]),
-                  tl.reshape(ok, [NR * BG]))
-        hcl = tl.histogram(tl.reshape(t[:, None] * 128 + (bits >> 24), [NR * BG]), NR * 128,
-                            mask=tl.reshape(ok, [NR * BG]))
+        # fine bin keys (row * 32768 + bits >> 16, -1: none; -0.0 is never picked, as the int64 keys drop it) of the
+        # first NV rows only (NV >= n: rows past them are padding)
+        key = tl.reshape(tl.where(fin & (bits >= 0), t[:, None] * 32768 + (bits >> 16), -1), [NR // NV, NV * BG])
+        if NV < NR:
+            key = tl.max(tl.where((tl.arange(0, NR // NV) == 0)[:, None], key, -1), 0)
+        key = tl.reshape(key, [NV * BG])
+        _hist_add(hf_ptr + b * n * 32768, key, key >= 0)
+        hcl = tl.histogram(key >> 8, NV * 128, mask=key >= 0)  # (row * 128 + bits >> 24)
         gdc_launch_dependents()
-        i = tl.arange(0, NR * 128)
-        tl.atomic_add(hc_ptr + (b * n + i // 128) * 128 + i % 128, hcl, mask=hcl > 0, sem='relaxed')
+        i = tl.arange(0, NV * 128)
+        tl.atomic_add(hc_ptr + b * n * 128 + i, hcl, mask=hcl > 0, sem='relaxed')
 
 
 @triton.jit
@@ -436,9 +440,14 @@ def _refine_kernel(sb_ptr, p0_ptr, hc_ptr, hf_ptr, gc_ptr, gf_ptr, prm_ptr, sel_
     cut, b1, above = _bin16(hc_ptr, hf_ptr, r)
     if cut & (tl.program_id(0) * BB < done):
         at = (bits >> 16) == b1
-        _hist_add(gf_ptr + r * 65536, bits & 0xFFFF, at)
-        h = tl.histogram((bits >> 8) & 255, 256, mask=at)
-        tl.atomic_add(gc_ptr + r * 256 + tl.arange(0, 256), h, mask=h > 0, sem='relaxed')
+        na = tl.sum(at.to(tl.int32), 0)
+        if na > 16:
+            _hist_add(gf_ptr + r * 65536, bits & 0xFFFF, at)
+            h = tl.histogram((bits >> 8) & 255, 256, mask=at)
+            tl.atomic_add(gc_ptr + r * 256 + tl.arange(0, 256), h, mask=h > 0, sem='relaxed')
+        elif na > 0:  # (usual: few groups of the block in bin b1) plain atomics, at most 16 per address
+            tl.atomic_add(gf_ptr + r * 65536 + (bits & 0xFFFF), 1, mask=at, sem='relaxed')
+            tl.atomic_add(gc_ptr + r * 256 + ((bits >> 8) & 255), 1, mask=at, sem='relaxed')
     if ALL:
         tl.debug_barrier()
         if tl.atomic_add(prm_ptr + r * 512 + 3, 0, sem='acq_rel') >= 0:  # (a fence: the adds above, the reads below)
@@ -516,10 +525,14 @@ def select(iq, cos, sin, W, pool, layer, tbl, P0, n, ng=None, trow=None):
         return sel.fill_(-1)
     hc, hf, gc, gf, pc, prm = _scratch(dev, rows)
     sb = torch.empty(rows, NG, dtype=torch.int32, device=dev)
-    _scan_kernel[(triton.cdiv(NG, 64), B)](
+    NV = triton.next_power_of_2(n)
+    # long scans: 256 histogrammed scores per program (fewer runs -> fewer atomics, same sort size); short ones keep
+    # more programs
+    BG = max(64, 256 // NV) if NG >= 65536 else 64
+    _scan_kernel[(triton.cdiv(NG, BG), B)](
         iq, iq.stride(0), cos.contiguous(), sin.contiguous(), W['iq_norm'], pool['ik'], pool.get('iks', pool['ik']),
-        layer, tbl, tbl.stride(0), _trow(trow, P0), P0, sb, hc, hf, n, NG, NR=max(4, triton.next_power_of_2(n)),
-        BG=64, IKB=FMT['IKB'], num_warps=8, launch_pdl=PDL)
+        layer, tbl, tbl.stride(0), _trow(trow, P0), P0, sb, hc, hf, n, NG, NR=max(4, NV), NV=NV, BG=BG,
+        IKB=FMT['IKB'], num_warps=8, launch_pdl=PDL)
     grid = (triton.cdiv(NG, BB), rows)
     _refine_kernel[grid](sb, P0, hc, hf, gc, gf, prm, sel, n, NG, BB=BB, ALL=NG <= BB, num_warps=8, launch_pdl=PDL)
     if NG <= BB:
@@ -748,14 +761,14 @@ def compile_cases():
                dict(iq_ptr='*bf16', si='i32', cos_ptr='*fp32', sin_ptr='*fp32', qw_ptr='*bf16', ikp_ptr=ik,
                     iks_ptr='*fp32', layer='i32', tbl_ptr='*i64', tw='i32', trow_ptr='*i32', p0_ptr='*i32',
                     sb_ptr='*i32', hc_ptr='*i32', hf_ptr='*i32', n='i32', NG='i32'),
-               dict(NR=4, BG=64, IKB=f['IKB']), 8)
+               dict(NR=4, NV=1, BG=64, IKB=f['IKB']), 8)
         if vn == 'default':
-            for nr in (8, 16):  # verify rows
-                yield (f'qsa.scan NR={nr}', _scan_kernel,
+            for nr, nv, bg in ((4, 1, 256), (4, 2, 64), (4, 2, 128), (4, 4, 64), (8, 8, 64), (16, 16, 64)):  # n > 1: verify
+                yield (f'qsa.scan NR={nr} NV={nv} BG={bg}', _scan_kernel,
                        dict(iq_ptr='*bf16', si='i32', cos_ptr='*fp32', sin_ptr='*fp32', qw_ptr='*bf16', ikp_ptr=ik,
                             iks_ptr='*fp32', layer='i32', tbl_ptr='*i64', tw='i32', trow_ptr='*i32', p0_ptr='*i32',
                             sb_ptr='*i32', hc_ptr='*i32', hf_ptr='*i32', n='i32', NG='i32'),
-                       dict(NR=nr, BG=64, IKB=0), 8)
+                       dict(NR=nr, NV=nv, BG=bg, IKB=0), 8)
             sp = dict(sb_ptr='*i32', p0_ptr='*i32', hc_ptr='*i32', hf_ptr='*i32', gc_ptr='*i32', gf_ptr='*i32', n='i32', NG='i32')
             for a in (0, 1):
                 yield f'qsa.refine ALL={a}', _refine_kernel, dict(sp, prm_ptr='*i32', sel_ptr='*i32'), \
