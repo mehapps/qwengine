@@ -185,6 +185,7 @@ class Scheduler:
         self.tp = self.td = 0.0  # prefill / decode time while both kinds run (time share)
         self.retry = 0.0         # blocked head: no admission attempt before this (reset when anything changes)
         self.dend = 0.0          # end of the last decode step if nothing else ran since (decode_gap_s)
+        self.jobs = []           # (fn, result list, event): run on this thread between steps (QW_BENCH)
         _instrument(eng)
         threading.Thread(target=self._worker, daemon=True).start()
 
@@ -216,8 +217,15 @@ class Scheduler:
 
     def _iterate(self):
         with self.cv:
-            while not self.heap and not self.running():
+            while not self.heap and not self.running() and not self.jobs:
                 self.cv.wait()
+            jobs, self.jobs = self.jobs, []
+        for fn, box, ev in jobs:
+            try:
+                box.append(fn())
+            except Exception as e:  # (reported to the caller)
+                box.append({'error': repr(e)})
+            ev.set()
         for r in self.active():
             if r.cancel.is_set():
                 self._end(r, None)  # client gone: no park
@@ -467,6 +475,18 @@ def effort_of(body):
 @app.get('/health')
 def health():
     return {'ok': eng is not None}
+
+
+if os.environ.get('QW_BENCH') == '1':  # debug: kernel timings / bit-identity checks on the serving GPU (tests/kbench.py)
+    @app.post('/debug/kbench')
+    async def kbench(request: Request):
+        from tests import kbench as kb
+        body, box, ev = await request.json(), [], threading.Event()
+        with sched.cv:
+            sched.jobs.append((lambda: kb.run(eng, body), box, ev))
+            sched.cv.notify()
+        await asyncio.to_thread(ev.wait)
+        return box[0]
 
 
 @app.get('/metrics')
