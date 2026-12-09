@@ -17,9 +17,9 @@ Scripts: `tests/gpu_profile.py`, `tests/gpu_window_a.py`, `tests/gpu_window_b.py
 | same with `min_tokens` (device-sampled since 12-09) | 281 short / 263 at 15k / 257 at 134k |
 | 962k prompt, another run, plain / `min_tokens` | 245 / 241 |
 | same, 12-08 (short / 2k / 15k / 134k / 534k / 962k) | 242–247 / 212 / 196 / 189 / 168 / 172 |
-| batch of 2 / 3 / 4 (aggregate, HTTP, 512 tokens each) | 389 / 512 / 608 |
-| 4 concurrent requests through the HTTP server (574 tokens incl. prefill) | 314 |
-| batch and concurrent rows before the 12-08 decode work | 211–213 / 173 / 331, 409, 478 / 257 |
+| batch of 2 / 3 / 4 (aggregate, HTTP, 512 tokens each; 12-09) | 461 / 627 / 763 |
+| 4 concurrent requests through the HTTP server (574 tokens incl. prefill; 12-09) | 321 |
+| batch and concurrent rows on 12-08 / before the 12-08 decode work | 389, 512, 608 / 314 ; 331, 409, 478 / 257 |
 | before the 12-05 kernel work (engine level): 1 request short / after 128k / batch 2, 3, 4 / 4 concurrent HTTP | 120.6 / 107.2 / 205 / 276 / 329 / 174 |
 
 The 2026-12-09 rows (single runs, ~±4% noise; random-word prompts as in tests/gpu_decode_http.py, 384 tokens, measured after
@@ -78,13 +78,16 @@ can flip a greedy near-tie), so the check is on content, not exact text.
 
 | case | result |
 |---|---|
-| 54k-token prompt, cold | 5.5 s (~9.8k tok/s) |
-| 234k-token prompt, cold | 24.5 s (~9.6k tok/s) |
-| 178k-token prompt (release gate) | 19 s (17 s on 2026-12-05) |
-| ~942k-token prompt (1M needle test) | 136 s (~6.9k tok/s) |
-| 717k / 959k-token prompt, drafter loaded (HTTP) | 92 s (~7.8k tok/s) / 140 s (~6.8k tok/s), needle found, 0 OOMs |
-| 6.3k / 12.7k / 25k-token prompt, cold (HTTP, 2026-12-08, before the decode work) | 0.51 / 0.98 / 1.91 s |
+| 6.2k / 12.7k / 25k / 54k-token prompt, cold (HTTP, 12-09) | 0.49 / 0.96 / 1.87 / 4.07 s (12.6k-13.5k tok/s) |
+| 134k / 233k / 534k-token prompt, cold (HTTP, 12-09) | 10.8 / 20.5 / 58.6 s (12.4k / 11.4k / 9.1k tok/s) |
+| 962k-token prompt (HTTP, 12-09) | 135 s (~7.1k tok/s) |
+| 178k-token prompt (release gate, 12-08) | 19 s |
+| 1M needle test, 8 prompts of ~942k tokens (12-04) | 136 s each, 8/8 found |
+| 54k / 234k-token prompt, cold (12-04/05) | 5.5 s (~9.8k tok/s) / 24.5 s (~9.6k tok/s) |
 | 16.7-megapixel image (65,536 patches), TTFT | 5.4–11.3 s (document / noise image, two runs) |
+
+The 12-09 prefill rows ran with the PLE table already in the page cache (read at startup since 12-09); the older
+rows may have read part of it from the SSD, which likely explains most of the difference (prefill code is unchanged).
 
 ## Prefix cache (multi-turn chats)
 
@@ -93,8 +96,8 @@ chunk boundaries (logits and greedy tokens).
 
 | history | cold prefill | from the GPU-parked state | from the SSD cache |
 |---|---|---|---|
-| 54k tokens | 5.5 s | 0.30 s TTFT | 0.43 s TTFT |
-| 234k tokens | 24.5 s | 0.31 s TTFT | 0.70 s TTFT |
+| 54k tokens | 5.5 s (4.1 s on 12-09) | 0.30 s TTFT | 0.43 s TTFT |
+| 234k tokens | 24.5 s (20.5 s on 12-09) | 0.31 s TTFT | 0.70 s TTFT |
 
 ## Release gate and long context
 
