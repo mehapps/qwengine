@@ -78,16 +78,32 @@ can flip a greedy near-tie), so the check is on content, not exact text.
 
 | case | result |
 |---|---|
-| 6.2k / 12.7k / 25k / 54k-token prompt, cold (HTTP, 12-09) | 0.49 / 0.96 / 1.87 / 4.07 s (12.6k-13.5k tok/s) |
-| 134k / 233k / 534k-token prompt, cold (HTTP, 12-09) | 10.8 / 20.5 / 58.6 s (12.4k / 11.4k / 9.1k tok/s) |
-| 962k-token prompt (HTTP, 12-09) | 135 s (~7.1k tok/s) |
-| 178k-token prompt (release gate, 12-08) | 19 s |
+| 6.2k / 12.7k / 25k / 54k-token prompt, cold (HTTP, 12-09) | 0.44 / 0.90 / 1.72 / 3.60 s (14.2k-14.8k tok/s) |
+| 134k / 233k / 534k-token prompt, cold (HTTP, 12-09) | 9.05 / 16.0 / 37.9 s (14.8k / 14.6k / 14.1k tok/s) |
+| 962k-token prompt (HTTP, 12-09) | 71.4 s (~13.5k tok/s) |
+| same rows before the 12-09 prefill work (6.2k / 12.7k / 25k / 54k; 134k / 233k / 534k; 962k) | 0.49 / 0.96 / 1.87 / 4.07; 10.8 / 20.5 / 58.6; 135 s |
+| 178k-token prompt (release gate, 12-09) | 13 s (19 s on 12-08) |
+| 1M needle test, 8 prompts of ~1.03M tokens (HTTP, 12-09) | 78 s each (~13.2k tok/s), 8/8 found |
 | 1M needle test, 8 prompts of ~942k tokens (12-04) | 136 s each, 8/8 found |
 | 54k / 234k-token prompt, cold (12-04/05) | 5.5 s (~9.8k tok/s) / 24.5 s (~9.6k tok/s) |
-| 16.7-megapixel image (65,536 patches), TTFT | 5.4–11.3 s (document / noise image, two runs) |
+| 16.7-megapixel image (65,536 patches), TTFT | 5.1–5.4 s (document / noise image, 12-09; 5.4–11.3 s before) |
 
-The 12-09 prefill rows ran with the PLE table already in the page cache (read at startup since 12-09); the older
-rows may have read part of it from the SSD, which likely explains most of the difference (prefill code is unchanged).
+Measured 2026-12-09 over HTTP on the production server (a canary of the release build, random-word prompts as in
+tests/gpu_decode_http.py, PLE table in the page cache; single runs, a few percent of noise, real traffic may share the
+GPU). The first prompt whose last chunk has a new size can include a one-time Triton compile after a code change.
+What changed (`QW_PROF_PREFILL=1` logs the GPU time of every prefill stage per chunk; the chunk at ~897k went from
+~819 ms to ~314 ms, a short-context chunk from ~271 to ~250 ms):
+- The indexer's top-512 selection for prefill chunks no longer writes a [rows, groups] int64 sort key per pair and runs
+  torch.topk over it (at ~880k: 98 ms of scoring + ~430 ms of topk / sort per chunk). `qsa.select_prefill` scores
+  every 12th group to get each row's lower bound (at least 512 groups score that much), scores all groups once keeping
+  only the keys above the bound (~6k per row), and picks the 512 largest with a radix select (at ~897k: 66 + 8 + 4 ms
+  per chunk). Same ids bit for bit: every prefill selection of a canary sweep up to 962k was compared with the old
+  path (4,660 calls, 0 rows differ), and first-token top-20 logprobs of 1k / 32k / 160k prompts equal the previous
+  build's exactly.
+- MoE prefill: the routing weights are applied in the w2 kernel's epilogue (the same two fp32 products torch did, so
+  the same bits), which drops a 268 MB elementwise pass per layer at 4k rows; 2 pipeline stages and a 128-wide w2 tile
+  (sweep on the serving GPU, `tests/kbench.py`: 2.65 -> 1.86 ms per layer at 4k rows, bit-identical).
+- DeltaNet prefill scan: 16 value columns per program (256 programs instead of 128), ~4% faster, same bits.
 
 ## Prefix cache (multi-turn chats)
 
@@ -104,10 +120,11 @@ chunk boundaries (logits and greedy tokens).
 | test | result |
 |---|---|
 | 16.7 MP image, then a document image read, then `json_schema` right after | pass (document read correctly, valid JSON) |
-| ~178k prompt with 6 × ~20k queued behind it | all 200, last done at 30 s, 0 restarts |
-| 1M needle: 8 prompts of ~942k tokens, needle at depths 6–94% | 8/8 |
+| ~178k prompt with 6 × ~20k queued behind it | all 200, last done at 19 s (12-09; 30 s before), 0 restarts |
+| 1M needle: 8 prompts of ~1.03M tokens (HTTP, 12-09; ~942k on 12-04), needle at depths 6–94% | 8/8 (lowest free VRAM 1.60 GiB) |
 | VIP request while a 60k prefill runs | VIP done first; the running prefill is never paused |
 | peak VRAM with the 1M-token pool allocated | 27.1 GiB allocated, ≥ 2.0 GiB free throughout |
+| lowest free VRAM (nvidia-smi, 250 ms polls) during a 962k-token prefill, 12-09 | 1.42 GiB (1.26 GiB on the build before) |
 
 ## Quality
 
