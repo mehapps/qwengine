@@ -182,3 +182,49 @@ def test_unmeasured_width_cost_from_nearest_measured():
         assert abs(spec.cost('copy', 3) - spec.STEP[3] * 1.4) < 1e-9
     finally:
         _costs(*old)
+
+
+def _df(ids, conf=0.99):
+    from types import SimpleNamespace
+
+    class DF:
+        V, calls = 10 ** 6, 0
+
+        def state(self, start=0):
+            return SimpleNamespace(n=start)
+
+        def extend(self, st, taps, n=None):
+            st.n += len(taps) if n is None else n
+
+        def draft(self, st, x0, k, temperature, gen, noise):
+            DF.calls += 1
+            return SimpleNamespace(ids=list(ids)[:k], conf=[conf] * k, cand=None, q=None)
+    return DF()
+
+
+def test_strong_copy_skips_the_drafter():
+    """A long verbatim match (an edit repeating file text) copies without paying a drafter round."""
+    ids = list(range(100, 160)) * 2
+    df = _df([1] * 7)
+    sp = spec.Spec(df, ids[:-1], want_q=False)
+    sp.copy.c = [0.95] * 5
+    d, _ = sp.propose(ids[-1])
+    assert df.calls == 0 and sp.last[0] == 'copy' and d[:3] == [100, 101, 102]
+    sp.copy.c = list(spec.Copy.PRIOR)   # weak copy statistics: the drafter runs again
+    sp.gate.gain = 2.0
+    sp.propose(5)
+    assert df.calls == 1
+
+
+def test_drafts_on_the_copy_get_its_continuation():
+    """Drafter drafts equal to the copy's start: the round also verifies the copy's next tokens (up to its width)."""
+    ids = list(range(100, 140)) * 2
+    df = _df(list(range(100, 107)))
+    sp = spec.Spec(df, ids[:-1], want_q=False)
+    sp.copy.c = [0.93] * 5   # best copy width ~12
+    sp.gate.a = [0.999] * 9  # drafts all but certain: the drafter's round beats the copy alone
+    sp.gate.gain = 50.0      # (drafter on even though the copy is strong)
+    d, _ = sp.propose(ids[-1])
+    assert df.calls == 1 and sp.last[0] == 'draft' and sp.last[2] == 7
+    assert len(d) > 7 and d == list(range(100, 100 + len(d)))
+    assert len(sp.propose(5, left=4)[0]) <= 3   # never past `left`

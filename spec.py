@@ -20,7 +20,9 @@ Exactness: a draft verified at row j was drawn from q_j given d_1..d_{j-1} (draf
 and every choice of how many drafts to verify depends only on the drafts before the cut (Gate.pick is a stopping
 rule), so accept() emits tokens distributed exactly as plain sampling from the target rows.
 """
+import json
 import math
+import os
 import time
 
 import numpy as np
@@ -294,6 +296,7 @@ class Spec:
         self.last = None  # (source, detail) of the last proposal, for commit()
         self.pend, self.npend = None, 0  # plain-step taps not yet in the drafter context (commit_plain)
         self.flushed = 0  # rows propose() last appended from that buffer (Runner leaves such rounds out of DRF)
+        self.trace = None  # a text file: one JSON line per step (QW_SPEC_TRACE, Runner)
 
     def prefill(self, taps, n=None):
         """taps of the next prompt rows (n rows; taps may hold only the last ones: dflash2.extend)."""
@@ -315,7 +318,9 @@ class Spec:
             b = self.copy.bucket(n)
             copy = self.copy.best(b, min(cap, len(self.look.span(j, cap))))
         self.flushed = 0
-        if self.st is not None and (self.fixed or self.gate.want()):
+        # a copy expected to beat what drafter rounds have been yielding (tokens per plain step) skips the drafter
+        strong = copy[0] and copy[1] / self.cost('copy', copy[0]) >= max(self.gate.gain, 1.0)
+        if self.st is not None and (self.fixed or (not strong and self.gate.want())):
             self.flushed = self._flush()
             d = self.df.draft(self.st, x0, min(self.fixed or 7, cap), self.temperature, gen, noise)
             m = len(d.ids) if self.fixed else self.gate.pick(d.conf, min(7, cap))
@@ -326,6 +331,10 @@ class Spec:
                 q = None
                 if self.temperature > 0 and self.want_q:
                     q = torch.zeros(m, self.df.V).scatter_(1, d.cand[:m], d.q[:m])
+                elif not self.fixed and copy[0] > m and self.look.span(j, m) == d.ids[:m]:
+                    # the drafts are the copy's start: verify the copy's continuation after them too (settle()d
+                    # rounds keep plain decoding's output whatever the drafts; the gate learns from its m only)
+                    return (d.ids[:m] + self.look.span(j + m, copy[0] - m, self.stop))[:cap], None
                 return d.ids[:m], q
             self.last = ('draft', d, 0)
         if copy[0]:
@@ -350,6 +359,11 @@ class Spec:
         self._learn(kept)
 
     def _learn(self, kept):
+        if self.trace is not None:
+            L = self.last
+            rec = dict(src=None) if L is None else dict(src='copy', b=L[1], n=L[2]) if L[0] == 'copy' else \
+                dict(src='draft', m=L[2], conf=[round(c, 3) for c in L[1].conf])
+            self.trace.write(json.dumps(dict(rec, kept=kept, gain=round(self.gate.gain, 3))) + '\n')
         if self.last is None:
             return
         if self.last[0] == 'copy':
@@ -400,7 +414,12 @@ class Runner:
         head = (lambda h: m._g(h.to(torch.bfloat16), m.lm_head)) if m.K is not None else \
             (lambda h: model.OPS['dense'](h.float(), m.lm_head))
         self.df = dflash2.DFlash2(head, m.embed_w, device=m.dev)
-        self.n = dict(rounds=0, drafted=0, kept=0, plain=0, tokens=0)  # /metrics: qwengine_spec_*_total
+        if m.K is not None:  # the drafter's 8-row bf16 GEMMs at weight bandwidth (torch's picks ran at ~1/3)
+            self.df.mm = lambda x, w: m.K.fp8.gemm(x, w)
+        # /metrics: qwengine_spec_*_total (drafts: drafter rounds, verified or not; copies: copy-only verifies)
+        self.n = dict(rounds=0, drafted=0, kept=0, plain=0, tokens=0, drafts=0, copies=0)
+        tr = os.environ.get('QW_SPEC_TRACE')  # debugging: per-step gate decisions of every request, appended
+        self.trace = open(tr, 'a', buffering=1) if tr else None
         self.t_plain = None  # EMA wall time of a lone plain step (kernel path): the unit of cost()
         # requests with host work per row (r.on_host: grammar masks) per kind (grammar?, logprobs?, sampled?): EMA wall
         # times of their own plain step, drafter round and per-row host work of a verify (_hcost; kept out of cost())
@@ -461,8 +480,10 @@ class Runner:
         if r.on_host:
             h = self._hkind(r)
             c = lambda kind, n: self._hcost(h, kind, n)  # noqa: E731
-        return Spec(self.df, r.ids, float(r.temperature or 0), 1.0 if r.top_p is None else float(r.top_p),
-                    int(r.top_k or 0), pre=r.pred, start=P, want_q=False, cost=c)
+        sp = Spec(self.df, r.ids, float(r.temperature or 0), 1.0 if r.top_p is None else float(r.top_p),
+                  int(r.top_k or 0), pre=r.pred, start=P, want_q=False, cost=c)
+        sp.trace = getattr(self, 'trace', None)
+        return sp
 
     def step(self, eng, reqs):
         looked = set()
@@ -477,6 +498,8 @@ class Runner:
                                                 for i in range(k)]).log()
             c0, t0 = self._caps(eng) if eng.dec is not None else 0, time.perf_counter()
             d, _ = r.sp.propose(r.out[-1], left=r.max_tokens - len(r.out), batch=1, noise=noise)
+            src = r.sp.last[0] if r.sp.last is not None else None
+            self._count(r, drafts=int(src == 'draft'), copies=int(src == 'copy'))
             # (draft() ends synced; a round that also appended many buffered plain rows isn't a drafter round's cost)
             if eng.dec is not None and r.sp.last is not None and r.sp.last[0] == 'draft' and r.sp.flushed <= 8 \
                     and self._caps(eng) == c0:
@@ -569,5 +592,5 @@ class Runner:
     def _count(self, r, **kw):
         tm = r.stats.setdefault('tm', {})
         for k, v in kw.items():
-            self.n[k] += v
+            self.n[k] = self.n.get(k, 0) + v
             tm['spec_' + k] = tm.get('spec_' + k, 0) + v
