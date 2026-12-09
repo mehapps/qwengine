@@ -41,6 +41,7 @@ from .common import PDL, commit_hist, gdc_launch_dependents, gdc_wait, mma32, si
 
 H, HK, DK, DV, CONV = 32, 16, 128, 128, 8192
 BT, BQ = 64, 32  # chunk length; query rows per output program
+DNP = dict(BV=16, NW=4)  # prefill scan: value columns per program (16: 256 programs, ~4% faster prefill, same bits), warps
 SCALE = DK ** -0.5
 
 
@@ -206,9 +207,9 @@ def prefill(qkv, a, b, z, W, state, conv, slot):
     _prep_kernel[(nch, H)](y, a, b, _sab(a, b), W['A_log'], W['dt_bias'], w, u, gc, T, BT=BT, num_warps=8)
     hs = torch.empty(nch, H, DK, DV, device=dev)
     vn = torch.empty(T, H, DV, device=dev)
-    BV = 32
-    _scan_kernel[(H, DV // BV)](y, w, u, gc, state, state.stride(0), slot, hs, vn, T, nch, BT=BT, BV=BV, num_warps=4,
-                                num_stages=1)
+    BV = DNP['BV']
+    _scan_kernel[(H, DV // BV)](y, w, u, gc, state, state.stride(0), slot, hs, vn, T, nch, BT=BT, BV=BV,
+                                num_warps=DNP['NW'], num_stages=1)
     o = torch.empty(T, H * DV, dtype=torch.bfloat16, device=dev)
     _out_kernel[(nch * (BT // BQ), H)](y, gc, hs, vn, z, _rs(z), W['norm'], o, T, BT=BT, BQ=BQ, num_warps=8)
     slots = torch.full((1,), slot, dtype=torch.int32, device=dev)  # (torch.tensor(..., device) would sync the host)
@@ -367,7 +368,7 @@ def compile_cases():
         dict(BT=BT), 8
     yield 'dn.scan', _scan_kernel, dict(y_ptr='*fp32', w_ptr='*fp32', u_ptr='*fp32', gc_ptr='*fp32', st_ptr='*fp32',
                                         ss='i64', slot='i32', hs_ptr='*fp32', vn_ptr='*fp32', T='i32', NCH='i32'), \
-        dict(BT=BT, BV=32), dict(num_warps=4, num_stages=1)
+        dict(BT=BT, BV=DNP['BV']), dict(num_warps=DNP['NW'], num_stages=1)
     yield 'dn.out', _out_kernel, dict(y_ptr='*fp32', gc_ptr='*fp32', hs_ptr='*fp32', vn_ptr='*fp32', z_ptr='*bf16',
                                       sz='i32', nw_ptr="*bf16", o_ptr="*bf16", T="i32"), dict(BT=BT, BQ=BQ), 8
     for nv in (1, NV):
