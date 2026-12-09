@@ -677,11 +677,14 @@ class Model:
         out = torch.empty(len(x), len(lin), dtype=dt, device=x.device) if out is None else out
         return self.K.fp8.gemm(x, lin.w if lin.q is None else lin.q, lin.s if s is None else s, out=out)
 
-    def _g2(self, x, la, lb, dt=torch.float32, out_b=None):
-        """(_g(x, la), _g(x, lb)) in one launch where fp8.gemm_pair can (decode rows; bit-identical)."""
-        o = [torch.empty(len(x), len(lin), dtype=dt, device=x.device) for lin in (la, lb)]
-        o[1] = o[1] if out_b is None else out_b
-        return self.K.fp8.gemm_pair(x, *((lin.w if lin.q is None else lin.q, lin.s, y) for lin, y in zip((la, lb), o)))
+    def _g2(self, x, la, lb, dt=torch.float32, out_b=None, glu=False):
+        """(_g(x, la), _g(x, lb)) in one launch where fp8.gemm_pair can (decode rows; bit-identical). glu: la is
+        gate | up and the first output is silu(gate) * up, bf16 (== common.silu_mul(_g(x, la)))."""
+        o = [torch.empty(len(x), len(la) // 2, dtype=torch.bfloat16, device=x.device) if glu else
+             torch.empty(len(x), len(la), dtype=dt, device=x.device),
+             torch.empty(len(x), len(lb), dtype=dt, device=x.device) if out_b is None else out_b]
+        return self.K.fp8.gemm_pair(x, *((lin.w if lin.q is None else lin.q, lin.s, y) for lin, y in zip((la, lb), o)),
+                                    glu=glu)
 
     def _edited(self, W, name, y):
         """edited() through common.edit (one launch, the same rounding at every batch size)."""
@@ -773,8 +776,8 @@ class Model:
         gu, dn, sh, hg = W['k/shared_gu'], W[s + 'down_proj.weight'], [], None
         if len(x) * 8 <= K.moe.DECODE:  # decode / verify: routing fused into the per-pair GEMVs, combined by moe_out
             s9 = (gu.q, gu.s, dn.q, dn.s) if K.moe.SHARED9 and gu.q is not None else None  # shared expert as pair 9
-            if s9 is None:  # shared gate|up and router in one launch (bit-identical to two gemms)
-                hg, lg = self._g2(x, gu, W['k/router'])
+            if s9 is None:  # shared silu(gate) * up and router in one launch (bit-identical to 2 gemms + silu_mul)
+                hg, lg = self._g2(x, gu, W['k/router'], glu=True)
             else:
                 lg = g(x, W['k/router'])
             y, wts, *sh = K.moe.route_pairs(x, lg[:, :256], self.E[layer].k, s9)
@@ -784,7 +787,7 @@ class Model:
                 K.common.prof_mark('dense')
             idx, wts = K.moe.route(lg[:, :256])
             y, wts = K.moe.moe(x, idx, wts, self.E[layer].k), None
-        sh = sh[0] if sh else g(K.common.silu_mul(g(x, gu) if hg is None else hg), dn)
+        sh = sh[0] if sh else g(K.common.silu_mul(g(x, gu)) if hg is None else hg, dn)
         if PROF:
             K.common.prof_mark('dense')
         ed = [W.get('edit/' + n) for n in ('mlp.experts.down_proj', s + 'down_proj.weight')]

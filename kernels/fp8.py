@@ -15,7 +15,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .common import PDL, cvt, gdc_launch_dependents, gdc_wait, mma, prefetch_l2
+from .common import PDL, cvt, gdc_launch_dependents, gdc_wait, mma, prefetch_l2, silu, silu_mul
 
 E4M3_MAX = 448.0
 
@@ -32,19 +32,28 @@ def quant_w(w, rows=16384):
 
 @triton.jit
 def _mma_part(x_ptr, w_ptr, s_ptr, y_ptr, T, N, K, sx, sw, sy, pn, pt, HAS_S: tl.constexpr, BT: tl.constexpr,
-              BN: tl.constexpr, BK: tl.constexpr):
-    """Tile (pn, pt) of y = (x @ w^T) * s on tensor cores. (Split-K, 2026-12-07: only the shared expert's gate|up
+              BN: tl.constexpr, BK: tl.constexpr, GLU: tl.constexpr = False):
+    """Tile (pn, pt) of y = (x @ w^T) * s on tensor cores. GLU: w is [2N, K] gate | up and y [T, N] = silu(gate) * up;
+    the tile's BN weight rows are BN / 2 gate rows and their up rows (a column's MMA result doesn't depend on its place
+    in the tile: bit-identical to the fp32 [T, 2N] product then common.silu_mul; a second accumulator for the up rows
+    instead was 2x slower, 2026-12-09). (Split-K, 2026-12-07: only the shared expert's gate|up
     gained, 3.3 -> 2.65 µs, and it changes bits: not kept.)"""
     t = pt * BT + tl.arange(0, BT)
-    n = pn * BN + tl.arange(0, BN)
+    if GLU:
+        j = tl.arange(0, BN)
+        n = pn * (BN // 2) + j % (BN // 2)  # output column
+        r = tl.minimum(n, N - 1) + N * (j // (BN // 2))  # its gate row, then its up row
+    else:
+        n = pn * BN + tl.arange(0, BN)
+        r = tl.minimum(n, N - 1)
     k = tl.arange(0, BK)
     tm, nm = t < T, n < N
     # weights: clamp instead of masking (out-of-range rows are computed and not stored): fewer registers. Activations:
     # small tiles mask, because clamped x rows (duplicate addresses) made T < 16 up to 2x slower than T = 16 on sm_120
     xp = x_ptr + (t if BT <= 64 else tl.minimum(t, T - 1))[:, None] * sx + k[None, :]
-    wp = w_ptr + tl.minimum(n, N - 1)[None, :] * sw + k[:, None]
+    wp = w_ptr + r[None, :] * sw + k[:, None]
     acc = tl.zeros([BT, BN], tl.float32)
-    prefetch_l2(w_ptr + tl.minimum(n, N - 1) * sw, K, 256)  # (decode chain A/B: 256 B > 128, 512, 1024)
+    prefetch_l2(w_ptr + r * sw, K, 256)  # (decode chain A/B: 256 B > 128, 512, 1024)
     gdc_wait()
     for _ in range(0, K, BK):  # K % BK == 0 (asserted by the caller)
         xv = tl.load(xp, mask=tm[:, None], other=0.) if BT <= 64 else tl.load(xp)
@@ -53,7 +62,12 @@ def _mma_part(x_ptr, w_ptr, s_ptr, y_ptr, T, N, K, sx, sw, sy, pn, pt, HAS_S: tl
         wp += BK
     gdc_launch_dependents()
     if HAS_S:
-        acc = acc * tl.load(s_ptr + n, mask=nm, other=0.)[None, :]
+        acc = acc * tl.load(s_ptr + r, mask=nm, other=0.)[None, :]
+    if GLU:
+        g, u = tl.split(tl.permute(tl.reshape(acc, [BT, 2, BN // 2]), [0, 2, 1]))
+        acc = silu(g) * u
+        n = pn * (BN // 2) + tl.arange(0, BN // 2)
+        nm = n < N
     tl.store(y_ptr + t[:, None] * sy + n[None, :], cvt(acc, y_ptr.dtype.element_ty), mask=tm[:, None] & nm[None, :])
 
 
@@ -97,15 +111,17 @@ def _gemv_kernel(x_ptr, w_ptr, s_ptr, y_ptr, T, N, K, sx, sw, sy, HAS_S: tl.cons
 @triton.jit
 def _pair_kernel(x_ptr, T, K, sx, w1_ptr, s1_ptr, y1_ptr, N1, sw1, sy1, w2_ptr, s2_ptr, y2_ptr, N2, sw2, sy2,
                  HAS_S1: tl.constexpr, BT1: tl.constexpr, BN1: tl.constexpr, BK1: tl.constexpr,
-                 HAS_S2: tl.constexpr, BT2: tl.constexpr, BN2: tl.constexpr, BK2: tl.constexpr):
+                 HAS_S2: tl.constexpr, BT2: tl.constexpr, BN2: tl.constexpr, BK2: tl.constexpr,
+                 GLU: tl.constexpr = False):
     """gemm_pair: programs [0, P1) are the MMA tiles of projection 1 (as _gemm_kernel), the rest the GEMV
     programs of projection 2 (as _gemv_kernel): the same code per row, so both outputs match two gemm calls bit for
     bit, with one launch."""
     pid = tl.program_id(0)
-    nb1 = tl.cdiv(N1, BN1)
+    nb1 = tl.cdiv(N1, BN1 // 2 if GLU else BN1)
     p1 = nb1 * tl.cdiv(T, BT1)
     if pid < p1:
-        _mma_part(x_ptr, w1_ptr, s1_ptr, y1_ptr, T, N1, K, sx, sw1, sy1, pid % nb1, pid // nb1, HAS_S1, BT1, BN1, BK1)
+        _mma_part(x_ptr, w1_ptr, s1_ptr, y1_ptr, T, N1, K, sx, sw1, sy1, pid % nb1, pid // nb1, HAS_S1, BT1, BN1, BK1,
+                  GLU)
     else:
         nb2 = tl.cdiv(N2, BN2)
         _gemv_part(x_ptr, w2_ptr, s2_ptr, y2_ptr, T, N2, K, sx, sw2, sy2, (pid - p1) % nb2, (pid - p1) // nb2, HAS_S2,
@@ -143,23 +159,30 @@ def gemm(x, q, s=None, out=None, tile=None):
     return out
 
 
-def gemm_pair(x, a, b):
+def gemm_pair(x, a, b, glu=False):
     """Two projections of the same x in one launch: a, b = (q, s, out) as gemm's arguments (out given); a must take
-    the MMA kernel at this T and b the GEMV (else: two gemm calls). Bit-identical to gemm(x, *a), gemm(x, *b)."""
+    the MMA kernel at this T and b the GEMV (else: two gemm calls). Bit-identical to gemm(x, *a), gemm(x, *b).
+    glu: a's q is [2N, K] gate | up and its out [T, N] gets silu(gate) * up (the shared expert's down-proj input), bit
+    for bit common.silu_mul(gemm(x, q, s, fp32 out)) cast to out's dtype."""
     T, K = x.shape
     ta, tb = tiles(T, a[0].shape[0]), tiles(T, b[0].shape[0])
     if ta[1] < 16 or tb[1] >= 16 or ta[3] != tb[3]:
+        if glu:
+            a[2].copy_(silu_mul(gemm(x, a[0], a[1], torch.empty(T, a[0].shape[0], device=x.device))))
+            return a[2], gemm(x, b[0], b[1], b[2])
         return gemm(x, a[0], a[1], a[2]), gemm(x, b[0], b[1], b[2])
     (q1, s1, y1), (q2, s2, y2) = a, b
     BK2 = min(tb[2], K)
     assert K % ta[2] == 0 and K % BK2 == 0 and x.stride(1) == 1 and q1.stride(1) == q2.stride(1) == 1
     assert y1.stride(1) == y2.stride(1) == 1 and q2.shape[1] == q1.shape[1] == K
-    N1, N2 = q1.shape[0], q2.shape[0]
-    grid = triton.cdiv(N1, ta[1]) * triton.cdiv(T, ta[0]) + triton.cdiv(N2, tb[1]) * triton.cdiv(T, tb[0])
+    N1, N2 = q1.shape[0] // (2 if glu else 1), q2.shape[0]
+    assert y1.shape[1] == N1 and y2.shape[1] == N2
+    grid = (triton.cdiv(N1, ta[1] // (2 if glu else 1)) * triton.cdiv(T, ta[0]) +
+            triton.cdiv(N2, tb[1]) * triton.cdiv(T, tb[0]))
     _pair_kernel[(grid,)](x, T, K, x.stride(0), q1, q1 if s1 is None else s1, y1, N1, q1.stride(0), y1.stride(0),
                           q2, q2 if s2 is None else s2, y2, N2, q2.stride(0), y2.stride(0),
                           HAS_S1=s1 is not None, BT1=ta[0], BN1=ta[1], BK1=ta[2],
-                          HAS_S2=s2 is not None, BT2=tb[0], BN2=tb[1], BK2=BK2,
+                          HAS_S2=s2 is not None, BT2=tb[0], BN2=tb[1], BK2=BK2, GLU=glu,
                           num_warps=ta[3], num_stages=(ta + (3,))[4], launch_pdl=PDL)
     return y1, y2
 
@@ -172,11 +195,12 @@ def compile_cases():
                    dict(x_ptr='*bf16', w_ptr=w, s_ptr='*fp32', y_ptr='*bf16', T='i32', N='i32', K='i32', sx='i32',
                         sw='i32', sy='i32'),
                    dict(HAS_S=w != '*bf16', BT=BT, BN=BN, BK=BK), dict(num_warps=nw, num_stages=st[0] if st else 3))
-    for T, N1, N2 in ((1, 9216, 640), (16, 1024, 257)):  # gemm_pair: qsa q|k|v + indexer qk, shared gu + router
+    # gemm_pair: qsa q|k|v + indexer qk, shared silu(gate) * up + router
+    for T, N1, N2, glu in ((1, 9216, 640, False), (1, 1024, 257, True), (16, 1024, 257, True)):
         (BT1, BN1, BK1, nw, st), (BT2, BN2, BK2, _) = tiles(T, N1), tiles(T, N2)
-        yield (f'fp8.gemm_pair T={T} N={N1}+{N2}', _pair_kernel,
+        yield (f'fp8.gemm_pair T={T} N={N1}+{N2}{" glu" if glu else ""}', _pair_kernel,
                dict(x_ptr='*bf16', T='i32', K='i32', sx='i32', w1_ptr='*fp8e4nv', s1_ptr='*fp32', y1_ptr='*bf16',
                     N1='i32', sw1='i32', sy1='i32', w2_ptr='*bf16', s2_ptr='*fp32', y2_ptr='*fp32', N2='i32',
                     sw2='i32', sy2='i32'),
-               dict(HAS_S1=True, BT1=BT1, BN1=BN1, BK1=BK1, HAS_S2=False, BT2=BT2, BN2=BN2, BK2=BK2),
+               dict(HAS_S1=True, BT1=BT1, BN1=BN1, BK1=BK1, HAS_S2=False, BT2=BT2, BN2=BN2, BK2=BK2, GLU=glu),
                dict(num_warps=nw, num_stages=st))
