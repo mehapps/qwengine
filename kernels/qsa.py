@@ -35,8 +35,9 @@ API (W = {'q_norm', 'k_norm': [256], 'iq_norm', 'ik_norm': [128]}, the checkpoin
         (histograms of the low 16 bits in the threshold bin), _count_kernel (exact threshold, per-block counts) and
         _compact_kernel (ascending writes, ties -> lower groups); all parallel over 1,024-group blocks (NG <= 1024:
         _refine_kernel does all three). Larger n
-        (prefill): select_ref, which never holds the full score matrix: queries go in
-        waves of <= WAVE_BYTES of int64 sort keys, then torch.topk. Both give the same ids bit for bit.
+        (prefill, B = 1): select_prefill (a sampled lower bound, one scoring pass keeping the keys above it, a radix
+        select per row; see there). select_ref (waves of <= WAVE_BYTES of int64 sort keys, then torch.topk) is the
+        reference; all give the same ids bit for bit.
     o = attention(qg, cos, sin, W, pool, layer, tbl, P0, n, sel=None, dense=False, splits=None)
         qg [B*n, 8192] raw q_proj output (per head: 256 query | 256 gate) -> o [B*n, 4096] bf16 = gated attention
         output (the o_proj input); qg's row stride may be any multiple of 512 (a view of the fused q|k|v GEMM
@@ -44,13 +45,15 @@ API (W = {'q_norm', 'k_norm': [256], 'iq_norm', 'ik_norm': [128]}, the checkpoin
         share each K/V tile. Otherwise one query per program: its finished groups (all of them when <= 512, else
         sel) in ascending order, then the tail group; split over `splits` programs (default: 8 for small batches).
 """
+import os
+
 import torch
 import triton
 import triton.language as tl
 
 import kvpool
 import ref
-from .common import PDL, _I, gdc_launch_dependents, gdc_wait, mma, rne, sigmoid, to_bf16, to_e4m3
+from .common import PDL, PROF, _I, gdc_launch_dependents, gdc_wait, mma, prof_mark, rne, sigmoid, to_bf16, to_e4m3
 
 NH, NKV, HD, ROT, IH, ID = 16, 2, 256, 64, 4, 128
 TOPK = 512  # groups (2,048 tokens)
@@ -514,7 +517,19 @@ def select(iq, cos, sin, W, pool, layer, tbl, P0, n, ng=None, trow=None):
     """Decode / verify (n <= 16): score kernel + histograms, then refine / count / compact; == select_ref bit for
     bit. Every launch is parallel over the row's blocks: the cost doesn't depend on the score distribution."""
     if n > 16:
-        return select_ref(iq, cos, sin, W, pool, layer, tbl, P0, n, ng, trow)
+        if len(P0) != 1 or ng is None or ng <= TOPK:
+            return select_ref(iq, cos, sin, W, pool, layer, tbl, P0, n, ng, trow)
+        sel = select_prefill(iq, cos, sin, W, pool, layer, tbl, P0, n, ng, trow)
+        if SEL_CHECK:
+            _nsel[0] += 1
+            if _nsel[0] % SEL_CHECK == 0:  # (a mismatch serves the reference)
+                want = select_ref(iq, cos, sin, W, pool, layer, tbl, P0, n, ng, trow)
+                bad = int((sel != want).any(1).sum())
+                print(f'sel check: layer {layer} P0 {int(P0[0])} rows {n} groups {ng}: {bad} rows differ', flush=True)
+                sel = want if bad else sel
+                if PROF:
+                    prof_mark('sel_check')
+        return sel
     B = len(P0)
     dev = iq.device
     NG = int((P0.max() + n) // 4) if ng is None else ng
@@ -539,6 +554,218 @@ def select(iq, cos, sin, W, pool, layer, tbl, P0, n, ng=None, trow=None):
         return sel
     _count_kernel[grid](sb, P0, hc, hf, gc, gf, pc, prm, n, NG, BB=BB, num_warps=8, launch_pdl=PDL)
     _compact_kernel[grid](sb, P0, hc, hf, gc, gf, pc, prm, sel, n, NG, BB=BB, num_warps=8, launch_pdl=PDL)
+    return sel
+
+
+@triton.jit(do_not_specialize=['q0', 'm', 'NJ', 'KS', 'C', 'SEG'])  # (no recompiles as the shapes move)
+def _pscore_kernel(iq_ptr, si, cos_ptr, sin_ptr, qw_ptr, ikp_ptr, iks_ptr, layer, tbl_ptr, tw, trow_ptr, p0_ptr,
+                   lb_ptr, out_ptr, cnt_ptr, act_ptr, q0, m, NJ, KS, C, SEG,
+                   BQ: tl.constexpr, BG: tl.constexpr, IKB: tl.constexpr, SAMPLE: tl.constexpr, ONE: tl.constexpr):
+    """select_prefill's scoring pass, program (SEG group indices j, BQ rows) over rows q0..q0+m of one sequence: the
+    scores of _score_kernel (same ops, same order: bit-identical), never stored whole. SAMPLE: out [m, NJ] int32 =
+    the score bits of groups j * KS (-1: not finished). Else (KS = 1): appends each finished group's int64 sort key
+    (_score_kernel's) >= lb[row] to out [m, C] (unordered; cnt [m] counts every append, those past C aren't stored);
+    rows with act[row] == 0 are skipped. ONE: the 4 heads in one MMA (q row r = head r // BQ of row r % BQ), their
+    ReLUs summed in the same order (as _scan_kernel; the MMA's sum per element doesn't depend on the tile)."""
+    i = tl.program_id(1) * BQ + tl.arange(0, BQ)  # row of the wave
+    im = i < m
+    t = q0 + tl.minimum(i, m - 1)  # row of the chunk (B = 1)
+    gdc_wait()
+    done = tl.where(im, (tl.load(p0_ptr) + t + 1) // 4, 0)
+    if SAMPLE:
+        hi = NJ
+        lb = tl.zeros([BQ], tl.int64)
+    else:
+        done = tl.where(tl.load(act_ptr + i, mask=im, other=0) != 0, done, 0)
+        lb = tl.load(lb_ptr + i, mask=im, other=0)
+        hi = tl.minimum(tl.max(done, 0), NJ)  # (KS = 1) groups past every active row's finished ones: skipped
+    j0 = tl.program_id(0) * SEG
+    if j0 < hi:
+        lim = tl.max(done, 0)
+        tb = tbl_ptr + tl.load(trow_ptr) * tw
+        d = tl.arange(0, _ID)
+        if ONE:
+            r4 = tl.arange(0, 4 * BQ)
+            t4 = q0 + tl.minimum(tl.program_id(1) * BQ + r4 % BQ, m - 1)
+            q4 = to_bf16(_norm_rope(iq_ptr, qw_ptr, cos_ptr, sin_ptr, t4 * si + (r4 // BQ) * _ID, t4, _ID))
+        else:
+            qa = to_bf16(_norm_rope(iq_ptr, qw_ptr, cos_ptr, sin_ptr, t * si, t, _ID))
+            qb = to_bf16(_norm_rope(iq_ptr, qw_ptr, cos_ptr, sin_ptr, t * si + _ID, t, _ID))
+            qc = to_bf16(_norm_rope(iq_ptr, qw_ptr, cos_ptr, sin_ptr, t * si + 2 * _ID, t, _ID))
+            qd = to_bf16(_norm_rope(iq_ptr, qw_ptr, cos_ptr, sin_ptr, t * si + 3 * _ID, t, _ID))
+        for jj in range(j0, tl.minimum(j0 + SEG, hi), BG):
+            j = jj + tl.arange(0, BG)
+            g = j * KS
+            gm = (j < hi) & (g < lim)
+            grow = tl.load(tb + g // 64, mask=gm, other=0) * 64 + g % 64
+            k = tl.load(ikp_ptr + grow[None, :] * _IK_G + layer * _ID + d[:, None], mask=gm[None, :],
+                        other=0.).to(tl.bfloat16)
+            if ONE:
+                x = tl.maximum(_qk(q4, k), 0.)  # [head, row, group]
+                x = tl.reshape(tl.permute(tl.reshape(x, [2, 2, BQ, BG]), (2, 3, 0, 1)), [BQ, BG, 2, 2])
+                e, o = tl.split(x)  # heads 0, 2 | 1, 3
+                h0, h2 = tl.split(e)
+                h1, h3 = tl.split(o)
+                acc = h0 + h1 + h2 + h3
+            else:
+                acc = tl.zeros([BQ, BG], tl.float32)
+                acc += tl.maximum(_qk(qa, k), 0.)
+                acc += tl.maximum(_qk(qb, k), 0.)
+                acc += tl.maximum(_qk(qc, k), 0.)
+                acc += tl.maximum(_qk(qd, k), 0.)
+            if IKB:
+                score = acc * 0.08838834764831845
+            else:
+                score = acc * (tl.load(iks_ptr + grow * 10 + layer, mask=gm, other=0.) * 0.08838834764831845)[None, :]
+            bits = score.to(tl.int32, bitcast=True)
+            fin = g[None, :] < done[:, None]
+            if SAMPLE:
+                tl.store(out_ptr + i[:, None].to(tl.int64) * NJ + j[None, :], tl.where(fin, bits, -1),
+                         mask=im[:, None] & (j < NJ)[None, :])
+            else:
+                key = (bits.to(tl.int64) << 20) | (1048575 - g)[None, :]
+                ok = fin & (key >= lb[:, None])  # (lb >= 0: drops -0.0, as select_ref's val >= 0)
+                c = tl.sum(ok.to(tl.int32), 1)
+                base = tl.atomic_add(cnt_ptr + i, c, mask=c > 0, sem='relaxed')
+                pos = base[:, None] + tl.cumsum(ok.to(tl.int32), 1) - 1
+                tl.store(out_ptr + i[:, None].to(tl.int64) * C + pos, key, mask=ok & (pos < C))
+
+
+@triton.jit
+def _kth_level(xp, nv, prefix, above, T, go, LV: tl.constexpr, BITS: tl.constexpr, BT: tl.constexpr):
+    """One digit (11 bits, high to low) of _kth's radix select."""
+    SH: tl.constexpr = BITS - 11 * (LV + 1) if BITS - 11 * (LV + 1) > 0 else 0
+    WD: tl.constexpr = BITS - 11 * LV - SH
+    if go:
+        ar = tl.arange(0, BT)
+        h = tl.zeros([2048], tl.int32)
+        for t0 in range(0, nv, BT):
+            x = tl.load(xp + t0 + ar, mask=t0 + ar < nv, other=-1).to(tl.int64)
+            ok = (x >= 0) & ((x >> (SH + WD)) == prefix)
+            h += tl.histogram(((x >> SH) & ((1 << WD) - 1)).to(tl.int32), 2048, mask=ok)
+        b, ab = _suffix(h, above, 512)
+        b = tl.maximum(b, 0)
+        np_ = (prefix << WD) | b.to(tl.int64)
+        if LV == 0:
+            small = tl.sum(h, 0) <= 512
+        else:
+            small = tl.sum(h, 0) < 0
+        stop = small | (ab + tl.sum(tl.where(tl.arange(0, 2048) == b, h, 0), 0) == 512)
+        if SH == 0:  # (the last digit fixes T)
+            stop = b >= 0
+        T = tl.where(small, 0, tl.where(stop, np_ << SH, T))
+        prefix, above, go = np_, ab, ~stop
+    return prefix, above, T, go
+
+
+@triton.jit
+def _kth(xp, nv, BITS: tl.constexpr, BT: tl.constexpr):
+    """The 512th largest of the valid values in xp[0:nv] (int32 / int64, valid = 0 .. 2^BITS - 1, negative = not):
+    radix select over 11-bit digits, high to low, stopping once the digits so far fix the 512 largest (then the
+    smallest value with that prefix); 0 when <= 512 are valid. Values >= the result: the 512 largest (more on ties)."""
+    prefix = tl.full([], 0, tl.int64)
+    above = tl.full([], 0, tl.int32)
+    T = tl.full([], 0, tl.int64)
+    go = nv > 0
+    for lv in tl.static_range((BITS + 10) // 11):
+        prefix, above, T, go = _kth_level(xp, nv, prefix, above, T, go, lv, BITS, BT)
+    return T
+
+
+@triton.jit(do_not_specialize=['N', 'C', 'q0'])
+def _ptop_kernel(x_ptr, N, cnt_ptr, C, lb_ptr, act_ptr, sel_ptr, q0,
+                 BITS: tl.constexpr, MODE: tl.constexpr, BT: tl.constexpr):
+    """select_prefill's selections, one program per row r of x [m, N]. MODE 0: lb[r] = (the 512th largest sample score
+    bits) << 20: >= 512 groups score at least that, so no group below it is picked. MODE 1, rows whose candidates
+    overflowed (cnt > C): lb[r] = the 512th largest of the C kept keys (a tighter bound, the same argument), act[r] = 1,
+    cnt[r] = 0 (to redo); act[r] = 0 for the others. MODE 2: sel[q0 + r] = the ascending group ids of the 512 largest
+    candidate keys (all when fewer), -1 padded."""
+    r = tl.program_id(0)
+    gdc_wait()
+    xp = x_ptr + r.to(tl.int64) * N
+    if MODE == 0:
+        T = _kth(xp, N, BITS, BT)
+        tl.store(lb_ptr + r, T << 20)
+    elif MODE == 1:
+        c = tl.load(cnt_ptr + r)
+        tl.store(act_ptr + r, (c > C).to(tl.int32))
+        if c > C:
+            tl.store(lb_ptr + r, _kth(xp, C, BITS, BT))
+            tl.store(cnt_ptr + r, 0)
+    else:
+        nv = tl.minimum(tl.load(cnt_ptr + r), C)
+        T = _kth(xp, nv, BITS, BT)
+        ar = tl.arange(0, BT)
+        sp = sel_ptr + (q0 + r).to(tl.int64) * 512
+        base = tl.full([], 0, tl.int32)
+        for t0 in range(0, nv, BT):
+            x = tl.load(xp + t0 + ar, mask=t0 + ar < nv, other=-1)
+            ch = (x >= T) & (x >= 0)
+            pos = base + tl.cumsum(ch.to(tl.int32), 0) - 1
+            tl.store(sp + pos, (1048575 - (x & 1048575)).to(tl.int32), mask=ch & (pos < 512))
+            base += tl.sum(ch.to(tl.int32), 0)
+        tl.debug_barrier()
+        i = tl.arange(0, 512)
+        v = tl.sort(tl.load(sp + i, mask=i < base, other=2147483647))
+        tl.store(sp + i, tl.where(i < base, v, -1))
+
+
+PCAP = 16384  # candidate keys kept per row by select_prefill (more: a retry with a tighter bound)
+PS = dict(BQ=16, BG=128, SEG=2048, NW=4, ONE=1)  # select_prefill's scoring tiles (rows, groups per MMA, groups per
+#                                                program, warps, all 4 heads in one MMA)
+SEL_CHECK = int(os.environ.get('QW_SEL_CHECK', 0))  # N > 0: every Nth prefill select is compared with select_ref
+_nsel = [0]
+
+
+def select_prefill(iq, cos, sin, W, pool, layer, tbl, P0, n, ng, trow=None):
+    """Prefill selection (B = 1, ng > 512 groups), == select_ref bit for bit, without its [rows, ng] int64 keys or
+    torch.topk: per wave of rows, (1) the scores of every KS-th group give each row a lower bound lb (the 512th
+    largest of them: at least 512 groups score that much, so a group below can't be picked), (2) one scoring pass
+    over all groups keeps the keys >= lb (~512 * KS per row, cap PCAP; an overflowing row is redone with the bound the
+    kept keys give), (3) a radix select picks the 512 largest keys of each row. One host sync per wave (overflow
+    check)."""
+    dev = iq.device
+    NG = ng
+    sel = torch.empty((n, TOPK), dtype=torch.int32, device=dev)
+    KS = min(12, max(2, NG // 4096))
+    S = triton.cdiv(NG, KS) if NG > PCAP else 0  # no sample needed when every group fits the candidates
+    m = max(16, min(n, WAVE_BYTES // (8 * PCAP + 4 * S)) // 16 * 16)
+    rows = min(m, n)
+    keys = torch.empty(rows, PCAP, dtype=torch.int64, device=dev)
+    samp = torch.empty(rows, S, dtype=torch.int32, device=dev) if S else keys
+    cnt = torch.empty(rows, dtype=torch.int32, device=dev)
+    lb = torch.zeros(rows, dtype=torch.int64, device=dev)
+    act = torch.empty(rows, dtype=torch.int32, device=dev)
+    BQ, BG, SEG, NW, ONE = PS['BQ'], PS['BG'], PS['SEG'], PS['NW'], PS['ONE']
+    common = (iq, iq.stride(0), cos.contiguous(), sin.contiguous(), W['iq_norm'], pool['ik'],
+              pool.get('iks', pool['ik']), layer, tbl, tbl.stride(0), _trow(trow, P0), P0, lb)
+    for q0 in range(0, n, m):
+        mm = min(m, n - q0)
+        if S:
+            _pscore_kernel[(triton.cdiv(S, SEG), triton.cdiv(mm, BQ))](
+                *common, samp, cnt, act, q0, mm, S, KS, 0, SEG, BQ=BQ, BG=BG, IKB=FMT['IKB'], SAMPLE=True, ONE=ONE,
+                num_warps=NW)
+            _ptop_kernel[(mm,)](samp, S, cnt, PCAP, lb, act, sel, q0, BITS=31, MODE=0, BT=1024, num_warps=8)
+            if PROF:
+                prof_mark('sel_sample')
+        cnt.zero_()
+        act.fill_(1)
+        for tries in range(8):
+            _pscore_kernel[(triton.cdiv(NG, SEG), triton.cdiv(mm, BQ))](
+                *common, keys, cnt, act, q0, mm, NG, 1, PCAP, SEG, BQ=BQ, BG=BG, IKB=FMT['IKB'], SAMPLE=False,
+                ONE=ONE, num_warps=NW)
+            _ptop_kernel[(mm,)](keys, PCAP, cnt, PCAP, lb, act, sel, q0, BITS=51, MODE=1, BT=1024, num_warps=8)
+            if PROF:
+                prof_mark('sel_cand')
+            if not bool(act[:mm].any()):  # (host sync)
+                break
+            print(f'select_prefill: {int(act[:mm].sum())} of {mm} rows overflowed {PCAP} candidates (layer {layer}, '
+                  f'{NG} groups), retry {tries + 1}', flush=True)
+        else:  # (never seen; bounded anyway)
+            return select_ref(iq, cos, sin, W, pool, layer, tbl, P0, n, ng, trow)
+        _ptop_kernel[(mm,)](keys, PCAP, cnt, PCAP, lb, act, sel, q0, BITS=51, MODE=2, BT=1024, num_warps=8)
+        if PROF:
+            prof_mark('sel_final')
     return sel
 
 
@@ -695,6 +922,9 @@ def _combine_kernel(qg_ptr, po_ptr, pm_ptr, o_ptr, SQ: tl.constexpr, NS: tl.cons
     tl.store(o_ptr + rh * 256 + d, to_bf16(acc / tl.sum(l * w, 0) * sigmoid(gate)))
 
 
+AT = dict(NW=8, ST=None)  # prefill (n > 16) sparse attention: num_warps, num_stages (None: Triton's default)
+
+
 def dense_bq(f):
     """Queries per dense tile: 8, or 4 with fp8 K / 8-dim scales (8 go over the shared memory or spill)."""
     return 4 if f['KF'] or f['GS'] == 8 else 8
@@ -716,6 +946,7 @@ def attention(qg, cos, sin, W, pool, layer, tbl, P0, n, sel=None, dense=False, s
     po = torch.empty(rows * NH * NS, HD, device=dev) if NS > 1 else o
     pm = torch.empty(rows * NH * NS, 2, device=dev) if NS > 1 else o
     selp = sel if sel is not None else P0  # (unread)
+    nw, st = (AT['NW'], AT['ST']) if n > 16 and not dense else (8, None)  # (prefill's sparse tiles: AT)
     qn = qg
     if f['RK']:
         q = ref.rms_norm(qg.unflatten(1, (NH, 2, HD))[:, :, 0].float(), W['q_norm'].float())
@@ -723,7 +954,8 @@ def attention(qg, cos, sin, W, pool, layer, tbl, P0, n, sel=None, dense=False, s
     _attn_kernel[(B * nqb, NKV, NS)](qg, qn, cos, sin, W['q_norm'], pool['k'], pool['ks'], pool['v'], pool['vs'], layer,
                                      tbl, tbl.stride(0), _trow(trow, P0), P0, selp, o, po, pm, n, nqb,
                                      SQ=qg.stride(0), DENSE=dense,
-                                     BQ=BQ, M=max(16, BQ * 8), NS=NS, **f, num_warps=8, launch_pdl=PDL)
+                                     BQ=BQ, M=max(16, BQ * 8), NS=NS, **f, num_warps=nw, launch_pdl=PDL,
+                                     **({} if st is None else dict(num_stages=st)))
     if NS > 1:
         _combine_kernel[(rows * NH,)](qg, po, pm, o, SQ=qg.stride(0), NS=NS, num_warps=4, launch_pdl=PDL)
     return o
@@ -773,6 +1005,18 @@ def compile_cases():
             for a in (0, 1):
                 yield f'qsa.refine ALL={a}', _refine_kernel, dict(sp, prm_ptr='*i32', sel_ptr='*i32'), \
                     dict(BB=BB, ALL=a), 8
+            for smp in (True, False):
+                yield (f'qsa.pscore SAMPLE={smp}', _pscore_kernel,
+                       dict(iq_ptr='*bf16', si='i32', cos_ptr='*fp32', sin_ptr='*fp32', qw_ptr='*bf16', ikp_ptr=ik,
+                            iks_ptr='*fp32', layer='i32', tbl_ptr='*i64', tw='i32', trow_ptr='*i32', p0_ptr='*i32',
+                            lb_ptr='*i64', out_ptr='*i32' if smp else '*i64', cnt_ptr='*i32', act_ptr='*i32',
+                            q0='i32', m='i32', NJ='i32', KS='i32', C='i32', SEG='i32'),
+                       dict(BQ=PS['BQ'], BG=PS['BG'], IKB=0, SAMPLE=smp, ONE=PS['ONE']), PS['NW'])
+            for mode in (0, 1, 2):
+                yield (f'qsa.ptop MODE={mode}', _ptop_kernel,
+                       dict(x_ptr='*i32' if mode == 0 else '*i64', N='i32', cnt_ptr='*i32', C='i32', lb_ptr='*i64',
+                            act_ptr='*i32', sel_ptr='*i32', q0='i32'),
+                       dict(BITS=31 if mode == 0 else 51, MODE=mode, BT=1024), 8)
             yield 'qsa.count', _count_kernel, dict(sp, pc_ptr='*i64', prm_ptr='*i32'), dict(BB=BB), 8
             yield ('qsa.compact', _compact_kernel, dict(sp, pc_ptr='*i64', prm_ptr='*i32', sel_ptr='*i32'),
                    dict(BB=BB), 8)

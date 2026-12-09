@@ -392,3 +392,40 @@ def test_fused_select_adversarial_scores():
             assert torch.equal(got, want), (name, P0, n, (got != want).sum())
             for t in qsa._scratch(torch.device('cpu'), 1)[:4]:  # the histograms are left zeroed
                 assert not t.any(), (name, ng)
+
+
+def test_prefill_select_matches_ref():
+    """select_prefill (sampled bound, candidate pass, radix select) == select_ref bit for bit: random scores, rows with
+    <= 512 finished groups, a small candidate cap (overflow retries), several waves, ties (zero scores, equal keys)."""
+    gen = torch.Generator().manual_seed(7)
+    W, pool = weights(gen), make_pool(pages=65)
+    tbl = torch.arange(1, 65)[None]  # 4,096 groups
+    ik = pool['ik'].view(65, 64, 10, 128)
+    cap, wave = qsa.PCAP, qsa.WAVE_BYTES
+
+    def same(P0, n, pcap=cap, wb=wave):
+        qsa.PCAP, qsa.WAVE_BYTES = pcap, wb
+        try:
+            P0t = torch.tensor([P0], dtype=torch.int32)
+            ng = (P0 + n) // 4
+            iq = torch.randn(n, 512, generator=gen).bfloat16()
+            cos, sin = torch.rand(n, 64, generator=gen), torch.rand(n, 64, generator=gen)
+            got = qsa.select(iq, cos, sin, W, pool, LAYER, tbl, P0t, n, ng=ng)
+            want = qsa.select_ref(iq, cos, sin, W, pool, LAYER, tbl, P0t, n, ng=ng)
+            assert torch.equal(got, want), (P0, n, pcap, (got != want).any(1).sum())
+        finally:
+            qsa.PCAP, qsa.WAVE_BYTES = cap, wave
+
+    same(1900, 300)                                  # rows with 475..549 finished groups, no sample
+    same(16000, 40, pcap=1024)                       # sample (stride 2) + bound, overflow retries
+    same(16000, 40, pcap=600)                        # several retries
+    same(9000, 70, pcap=1024, wb=16 * (8 * 1024 + 4 * 2250))  # waves of 16 rows
+    for name, edit in (('zero scores', lambda: ik[1:65:2, :, LAYER].zero_()),
+                       ('duplicated keys', lambda: ik[2:65:3, :, LAYER].copy_(ik[1, 0, LAYER]))):
+        saved = ik.clone()
+        edit()
+        if 'iks' in pool:
+            pool['iks'].view(65, 64, 10)[2:65:3, :, LAYER] = 0.5
+        same(16000, 24, pcap=1024)
+        same(7000, 24)
+        ik.copy_(saved)
