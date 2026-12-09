@@ -12,6 +12,9 @@ Scripts: `tests/gpu_profile.py`, `tests/gpu_window_a.py`, `tests/gpu_window_b.py
 
 | case | tok/s |
 |---|---|
+| 1 request, short context, HTTP, spec off (12-09 late) | 280–288 |
+| 1 request after a 134k prompt, HTTP, spec off (12-09 late) | 248–260 |
+| batch of 2 / 3 / 4, aggregate (12-09 late) | 473–478 / 623–637 / 763–777 |
 | 1 request, short context, HTTP, spec off | 277–282 |
 | 1 request after a 15k / 134k / 534k / 962k prompt, HTTP, spec off | 261 / 261–276 / 253 / 259 |
 | same with `min_tokens` (device-sampled since 12-09) | 281 short / 263 at 15k / 257 at 134k |
@@ -21,6 +24,14 @@ Scripts: `tests/gpu_profile.py`, `tests/gpu_window_a.py`, `tests/gpu_window_b.py
 | 4 concurrent requests through the HTTP server (574 tokens incl. prefill; 12-09) | 321 |
 | batch and concurrent rows on 12-08 / before the 12-08 decode work | 389, 512, 608 / 314 ; 331, 409, 478 / 257 |
 | before the 12-05 kernel work (engine level): 1 request short / after 128k / batch 2, 3, 4 / 4 concurrent HTTP | 120.6 / 107.2 / 205 / 276 / 329 / 174 |
+
+The "12-09 late" rows (two canary runs on the production server, same script; the before row on the same server was
+270 short / 243 at 134k / 446, 602, 719 batched) come from cheaper host prep between steps (the PLE warm-up now maps
+the table so gathers don't page-fault: prep 110 -> 46 µs at B = 1; stream wake-ups wait until the next step is
+launched), a faster hc mix (the up kernel's weights in one load instead of four serialized ones, the next kernel
+released right after the wait: ~8.5 -> ~6.4 µs per mix) and the shared expert's silu folded into its gate|up launch.
+All bit-identical. A torch.profiler trace overstated the host gap (~0.7 ms per step); without it the gap is ~0.15 ms
+engine-direct and ~0.3 ms over HTTP.
 
 The 2026-12-09 rows (single runs, ~±4% noise; random-word prompts as in tests/gpu_decode_http.py, 384 tokens, measured after
 the PLE table is warm) come from three changes: the PLE table is read into the page cache at startup (the model load evicts it, and every cold n-gram
@@ -45,16 +56,24 @@ equals eager decode token for token.
 
 | prompt | spec off | spec on | tokens / verify step | drafts kept |
 |---|---|---|---|---|
-| code (320 tokens) | 269 tok/s | 498 tok/s (1.85x) | 4.78 | 70% |
-| prose (148 tokens) | 272 tok/s | 273 tok/s (1.01x) | 1.07 | 35% |
-| tools offered, `tool_choice` auto (65 tokens) | 284 tok/s | 319 tok/s (1.12x) | 1.59 | 71% |
-| json_schema, greedy (77 tokens) | 273 tok/s | 292 tok/s (1.07x) | 1.35 | 79% |
-| json_schema, seeded T 0.8 (88 tokens) | 276 tok/s | 271 tok/s (0.98x) | 1.13 | 56% |
-| forced tool call (56 tokens) | 285 tok/s | 315 tok/s (1.10x) | 1.44 | 94% |
-| presence_penalty 1.5, seeded T 0.7 (320 tokens) | 228 tok/s | 251 tok/s (1.10x) | 2.64 | 62% |
-| logprobs, top 3 (200 tokens) | 289 tok/s | 543 tok/s (1.88x) | 5.13 | 74% |
+| code (320 tokens) | 287 tok/s | 667 tok/s (2.32x) | 4.78 | 74% |
+| prose (148 tokens) | 282 tok/s | 325 tok/s (1.15x) | 1.48 | 44% |
+| tools offered, `tool_choice` auto (65 tokens) | 291 tok/s | 346 tok/s (1.19x) | 1.55 | 48% |
+| json_schema, greedy (77 tokens) | 269 tok/s | 359 tok/s (1.33x) | 2.03 | 58% |
+| json_schema, seeded T 0.8 (88 tokens) | 283 tok/s | 296 tok/s (1.05x) | 1.29 | 46% |
+| forced tool call (56 tokens) | 299 tok/s | 337 tok/s (1.12x) | 1.44 | 50% |
+| presence_penalty 1.5, seeded T 0.7 (320 tokens) | 271 tok/s | 342 tok/s (1.26x) | 4.32 | 63% |
+| logprobs, top 3 (200 tokens) | 303 tok/s | 696 tok/s (2.30x) | 4.88 | 76% |
 
-Measured 2026-12-09 on the build with device sampling for grammar, logprobs and min_tokens (first run after a
+Measured 2026-12-09 late (canary on the production server, all outputs identical spec on/off) after the cheaper
+DFlash2 round: the drafter's context update after a verify is written by the next drafter round inside its CUDA graph
+(it ran outside the graph, one layer at a time, and was billed to the verify), its 5 layers' K/V come from one GEMM, its
+attention is split along the keys, and norm + RoPE, the block conv + residual and the candidate walk are Triton
+kernels; a prompt-lookup copy can also skip the drafter or extend its drafts. Learned costs went from drafter ~0.65 /
+verify fit 0.90 to 0.46 / 0.72 plain steps, so the gate now drafts on prose and tool calls too (before: 273 / 319 /
+1.01x / 1.12x for prose / tools, code 498).
+
+Earlier measurement, 2026-12-09, on the build with device sampling for grammar, logprobs and min_tokens (first run after a
 restart; single short runs, expect a few percent of noise: a repeat on the same server gave prose 0.95-0.96x, as the
 previous build also did, and presence 1.5 has ranged 0.96-1.10x). Every row speculates, including grammar (json_schema, forced tool
 call), penalties, logit_bias, min_p, min_tokens and logprobs: each draft row gets the sampler state plain decoding would
