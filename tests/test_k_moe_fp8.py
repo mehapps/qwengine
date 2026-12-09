@@ -152,3 +152,32 @@ def test_route_pairs_fused_routing_and_shared_pair():
     g = gq.float() * gs[:, None]
     act = (F.silu(x.float() @ g[:512].T) * (x.float() @ g[512:].T)).bfloat16().float()
     assert rel(sh, act @ (dq.float() * ds[:, None]).T) < 1e-4  # (a few act elements may round the other way)
+
+
+def test_moe_prefill_weights_in_w2_same_bits():
+    """The prefill w2 kernel multiplies by the routing weights itself: y[pair] == (expert output * weight_scale_2) *
+    wts, the two rounded fp32 products the old torch combine did (then the same torch sum). Same blocks both ways (the
+    interpreter's dot isn't per-row invariant; tile shapes are checked on the GPU, tests/kbench.py)."""
+    gen = torch.Generator().manual_seed(3)
+    W = fake_experts(gen)
+    T, H = 17, moe.H
+    used = torch.arange(0, moe.E, 23)
+    x = (torch.randn(T, 2048, generator=gen) * 0.5).bfloat16()
+    idx = torch.stack([used[torch.randperm(len(used), generator=gen)[:8]] for _ in range(T)])
+    wts = torch.rand(T, 8, generator=gen)
+    wts /= wts.sum(-1, keepdim=True)
+    BM, BN13, BN2, BK, nw = moe.cfg(8 * T)
+    sorted_e, pair = idx.reshape(-1).sort(stable=True)
+    n_blk = min(moe.E, 8 * T) + 8 * T // BM
+    be, b0, b1 = moe.blocks(sorted_e, BM, n_blk)
+    pair = pair.int()
+    act = torch.empty(8 * T, moe.NI, dtype=torch.bfloat16)
+    moe._w13_kernel[(moe.NI // BN13, n_blk)](x, pair, be, b0, b1, W['w13'], W['s13'], W['g13'], act, BM=BM, BN=BN13,
+                                             BK=BK, H=H, NI=moe.NI)
+    ys = []
+    for w in (torch.ones(T, 8), wts):
+        y = torch.empty(8 * T, H)
+        moe._w2_kernel[(H // BN2, n_blk)](act, pair, be, b0, b1, W['w2'], W['s2'], W['g2'], y, w.contiguous(), BM=BM,
+                                          BN=BN2, BK=BK, H=H, NI=moe.NI)
+        ys.append(y)
+    assert torch.equal(ys[1], ys[0] * wts.reshape(-1, 1))

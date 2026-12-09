@@ -36,7 +36,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .common import PDL, e2m1, gdc_launch_dependents, gdc_wait, mma, silu, to_bf16
+from .common import PDL, PROF, e2m1, gdc_launch_dependents, gdc_wait, mma, prof_mark, silu, to_bf16
 
 E, H, NI = 256, 2048, 512
 _E = tl.constexpr(E)
@@ -272,8 +272,9 @@ def _w13_kernel(x_ptr, pair_ptr, be_ptr, b0_ptr, b1_ptr, w_ptr, s_ptr, g_ptr, ac
 
 
 @triton.jit
-def _w2_kernel(act_ptr, pair_ptr, be_ptr, b0_ptr, b1_ptr, w_ptr, s_ptr, g_ptr, y_ptr,
+def _w2_kernel(act_ptr, pair_ptr, be_ptr, b0_ptr, b1_ptr, w_ptr, s_ptr, g_ptr, y_ptr, wts_ptr,
                BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, H: tl.constexpr, NI: tl.constexpr):
+    """y[pair] = (expert output * weight_scale_2) * wts[pair]: the two fp32 products torch's combine did (same bits)."""
     b = tl.program_id(1)
     e = tl.load(be_ptr + b)
     if e >= 0:
@@ -289,7 +290,9 @@ def _w2_kernel(act_ptr, pair_ptr, be_ptr, b0_ptr, b1_ptr, w_ptr, s_ptr, g_ptr, y
             a = tl.load(act_ptr + rc[:, None] * NI + k0 + k[None, :])
             acc = mma(a, tl.trans(_wtile(we, se, n, k0, NI // 2, NI // 16, BK)), acc)
         p = tl.load(pair_ptr + r, mask=rm, other=0)
-        tl.store(y_ptr + p[:, None].to(tl.int64) * H + n[None, :], acc * tl.load(g_ptr + e), mask=rm[:, None])
+        w = tl.load(wts_ptr + p, mask=rm, other=0.)
+        tl.store(y_ptr + p[:, None].to(tl.int64) * H + n[None, :], acc * tl.load(g_ptr + e) * w[:, None],
+                 mask=rm[:, None])
 
 
 @triton.jit
@@ -315,8 +318,11 @@ def route(lg):
 
 
 def cfg(P):
-    """(BM, BN13, BN2, BK, num_warps) of the prefill tiles (P > DECODE pairs); BK = weight elements per K step."""
-    return (64, 64, 64, 128, 4)
+    """(BM, BN13, BN2, BK, num_warps, num_stages) of the prefill tiles (P > DECODE pairs); BK = weight elements per K
+    step. GPU sweeps 2026-12-09 (layer 10, 4,096 tokens, whole moe() incl. sort and sum): 2.65 ms (64, 64, 64, 128, 4,
+    3 stages) -> 2.05 (2 stages) -> 1.86 (w2 128 wide, BK 64); 2,048 tokens 1.73 -> 1.24. Bit-identical: no tile
+    changes the MMA's k order (checked on the GPU, tests/kbench.py)."""
+    return (64, 64, 128, 64, 4, 2)
 
 
 DECODE = 128  # pairs: T <= 16 (batched decode, spec verify) takes the per-pair GEMV
@@ -376,7 +382,8 @@ def moe(x, idx, wts, W, tile=None):
     P = T * 8
     if P <= DECODE and tile is None:
         return gemv(x, idx, wts, W)
-    BM, BN13, BN2, BK, nw = tile or cfg(P)
+    BM, BN13, BN2, BK, nw, *st = tile or cfg(P)
+    st = dict(num_stages=st[0]) if st else {}
     flat = idx.reshape(-1)
     sorted_e, pair = flat.sort(stable=True)
     n_blk = min(E, P) + P // BM
@@ -385,20 +392,31 @@ def moe(x, idx, wts, W, tile=None):
     act = torch.empty(P, NI, dtype=torch.bfloat16, device=x.device)
     y = torch.empty(P, H, dtype=torch.float32, device=x.device)
     x = x.contiguous()
+    if PROF:
+        prof_mark('moe_route')
     _w13_kernel[(NI // BN13, n_blk)](x, pair, be, b0, b1, W['w13'], W['s13'], W['g13'], act,
-                                     BM=BM, BN=BN13, BK=BK, H=H, NI=NI, num_warps=nw)
-    _w2_kernel[(H // BN2, n_blk)](act, pair, be, b0, b1, W['w2'], W['s2'], W['g2'], y,
-                                  BM=BM, BN=BN2, BK=BK, H=H, NI=NI, num_warps=nw)
-    return (y.view(T, 8, H) * wts.view(T, 8, 1).float()).sum(1)
+                                     BM=BM, BN=BN13, BK=BK, H=H, NI=NI, num_warps=nw, **st)
+    if PROF:
+        prof_mark('moe_w13')
+    _w2_kernel[(H // BN2, n_blk)](act, pair, be, b0, b1, W['w2'], W['s2'], W['g2'], y, wts.float().contiguous(),
+                                  BM=BM, BN=BN2, BK=BK, H=H, NI=NI, num_warps=nw, **st)
+    if PROF:
+        prof_mark('moe_w2')
+    out = y.view(T, 8, H).sum(1)  # (the weights are in y already: w2 multiplies as torch did, then torch's sum)
+    if PROF:
+        prof_mark('moe_combine')
+    return out
 
 
 def compile_cases():
     t = dict(pair_ptr='*i32', be_ptr='*i32', b0_ptr='*i32', b1_ptr='*i32', w_ptr='*u8', s_ptr='*fp8e4nv', g_ptr='*fp32')
     yield 'moe.route', _route_kernel, dict(lg_ptr='*fp32', idx_ptr='*i32', w_ptr='*fp32', T='i32', sl='i32'), \
         dict(BT=1), 1
-    BM, BN13, BN2, BK, nw = cfg(4096)
-    yield 'moe.w13', _w13_kernel, dict(t, x_ptr='*bf16', act_ptr='*bf16'), dict(BM=BM, BN=BN13, BK=BK, H=H, NI=NI), nw
-    yield 'moe.w2', _w2_kernel, dict(t, act_ptr='*bf16', y_ptr='*fp32'), dict(BM=BM, BN=BN2, BK=BK, H=H, NI=NI), nw
+    BM, BN13, BN2, BK, nw, st = cfg(4096)
+    yield ('moe.w13', _w13_kernel, dict(t, x_ptr='*bf16', act_ptr='*bf16'), dict(BM=BM, BN=BN13, BK=BK, H=H, NI=NI),
+           dict(num_warps=nw, num_stages=st))
+    yield ('moe.w2', _w2_kernel, dict(t, act_ptr='*bf16', y_ptr='*fp32', wts_ptr='*fp32'),
+           dict(BM=BM, BN=BN2, BK=BK, H=H, NI=NI), dict(num_warps=nw, num_stages=st))
     BN13, BK13, BN2, BK2, nw13, nw2 = GEMV
     g = dict(idx_ptr='*i32', w_ptr='*u8', s_ptr='*fp8e4nv', g_ptr='*fp32', wts_ptr='*fp32', P='i32')
     for R, SH in ((True, False), (False, False), (True, True)):
