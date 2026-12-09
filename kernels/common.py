@@ -21,6 +21,42 @@ _I: tl.constexpr = tl.constexpr(INTERP)
 # still waits for this one to finish at its own gdc_wait). Both are no-ops without launch_pdl. QW_PDL=0 turns it off.
 PDL = os.environ.get('QW_PDL', '1') != '0' and not INTERP
 _PDL: tl.constexpr = tl.constexpr(PDL)
+
+# QW_PROF_PREFILL=1: GPU time per prefill stage (CUDA events at stage boundaries), one log line per chunk. Callers guard
+# with `if PROF`, so it costs nothing when off; on, it syncs once per chunk.
+PROF = os.environ.get('QW_PROF_PREFILL') == '1' and torch.cuda.is_available()
+_prof = None  # [(stage, event)] while a prefill chunk is profiled
+
+
+def _ev():
+    e = torch.cuda.Event(enable_timing=True)
+    e.record()
+    return e
+
+
+def prof_begin():
+    global _prof
+    _prof = [('', _ev())]
+
+
+def prof_mark(stage):
+    """The GPU time since the previous mark goes to stage (only between prof_begin and prof_end)."""
+    if _prof is not None:
+        _prof.append((stage, _ev()))
+
+
+def prof_end(tag):
+    global _prof
+    p, _prof = _prof, None
+    if not p or len(p) < 2:
+        return
+    p[-1][1].synchronize()
+    agg = {}
+    for (_, a), (s, b) in zip(p, p[1:]):
+        agg[s] = agg.get(s, 0.0) + a.elapsed_time(b)
+    tot = p[0][1].elapsed_time(p[-1][1])
+    print(f'prof {tag} gpu_ms {tot:.1f} | ' + ' '.join(f'{k}={v:.1f}' for k, v in sorted(agg.items(), key=lambda x: -x[1])),
+          flush=True)
 if INTERP:  # (the interpreter has no griddepcontrol; it runs launches one at a time anyway)
     @triton.jit
     def gdc_wait():

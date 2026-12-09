@@ -36,6 +36,7 @@ F8 = torch.float8_e4m3fn
 BUDGET = 2048  # tokens each query attends to besides its tail group (top 512 groups)
 FP8_DENSE = os.environ.get('QW_FP8', '1') != '0'
 GRAPH = os.environ.get('QW_GRAPH', '1') != '0'  # 0: decode runs eager (debugging)
+PROF = os.environ.get('QW_PROF_PREFILL') == '1'  # GPU time per prefill stage in the log (kernels/common.py prof_*)
 TAPS = (20, 24, 28, 32, 36)  # DFlash2's taps: the attention input (after hc mix) of these layers (dflash2.TAP_LAYERS + 1)
 TAP_ROWS = 2048              # a prefill chunk hands the drafter only its last rows (dflash2.WIN)
 VMAX = 16                    # rows of one speculative verify: the anchor + up to 15 drafts (spec.COPY_K)
@@ -580,7 +581,11 @@ class Model:
                                  irope=s.irope[None], irope_next=s.irope_next[None], slots=self.slot0, tbl=s.t[None],
                                  P0=torch.full((1,), s.pos, dtype=torch.int32, device=self.dev), B=1, n=T,
                                  decode=False, last=s.pos + T - 1, taps=tp, verify=False)
+            if PROF:
+                self.K.common.prof_begin()
             out = self._k_core(st, x, emb, cos, sin, last=logits != 'all')
+            if PROF:
+                self.K.common.prof_end(f'pos={s.pos} n={T}')
         else:
             p = torch.arange(s.pos, s.pos + T, device=self.dev)
             td = {} if taps else None
@@ -642,13 +647,19 @@ class Model:
             if i == 1:  # PLE adds to the whole residual: ple.gate settles the pending write first (in place)
                 self._k_ple(W, st, x, pe, pend)
                 pend = None
+                if PROF:
+                    self.K.common.prof_mark('ple')
             tap = taps is not None and i in TAPS
             direct = tap and len(taps) == len(x)  # (decode, verify: the mix writes the drafter tap itself)
             a, inj, x = self._mix(W['k/attn'], x, pend, taps[:, TAPS.index(i)] if direct else None)
             if tap and not direct:
                 taps[:, TAPS.index(i)].copy_(a[len(a) - len(taps):])
+            if PROF:
+                self.K.common.prof_mark('hc')
             y = self._k_deltanet(W, st, i, a) if ref.is_linear(i) else self._k_qsa(W, st, i, a, cos, sin)
             a, inj, x = self._mix(W['k/mlp'], x, (y, inj))
+            if PROF:
+                self.K.common.prof_mark('hc')
             pend = (self._k_moe(W, i, a), inj)
         if tail_next:
             st.irope.copy_(st.irope_next)
@@ -657,6 +668,8 @@ class Model:
                 pend = (self.K.common.moe_out(*pend[0]), pend[1])
             x, pend = x[st.n - 1::st.n], tuple(t[st.n - 1::st.n].contiguous() for t in pend)
         h = self._mix(self.final_k, x.contiguous(), pend)[0]
+        if PROF:
+            self.K.common.prof_mark('hc')
         return self._g(h, self.lm_head, out=out)
 
     def _g(self, x, lin, dt=torch.float32, s=None, out=None):
@@ -702,6 +715,8 @@ class Model:
         verify = getattr(st, 'verify', False)  # a verify's projections are the record commit() replays
         # qkv | z | a | b in one GEMM; the deltanet kernels read the column views
         p = g(x, W['k/dn_in'], bf, out=st.rec.p[dn_index(layer), :len(x)] if verify else None)
+        if PROF:
+            K.common.prof_mark('dense')
         qkv, z, ab = p[:, :8192], p[:, 8192:12288], p[:, 12288:]
         ga, gb = ab[:, :32], ab[:, 32:]
         S, cv = st.dn[:, dn_index(layer)], st.conv[:, dn_index(layer)]
@@ -711,7 +726,12 @@ class Model:
                                 write_state=not verify, hist=not verify).view(len(x), -1)  # (+ the conv history)
         else:
             o = K.deltanet.prefill(qkv, ga, gb, z, W['k/dn'], S, cv, 0)
-        return self._edited(W, a + 'out_proj.weight', g(o, W[a + 'out_proj.weight']))
+        if PROF:
+            K.common.prof_mark('deltanet')
+        o = self._edited(W, a + 'out_proj.weight', g(o, W[a + 'out_proj.weight']))
+        if PROF:
+            K.common.prof_mark('dense')
+        return o
 
     def _k_qsa(self, W, st, layer, x, cos, sin):
         """kernels/qsa.py: write K/V + finished indexer groups, select, attention; the tail advances (see _k_core).
@@ -723,18 +743,27 @@ class Model:
                           out_b=st.rec.iqk[li, :len(x)] if verify else None)
         qg, kr, v = p[:, :8192], p[:, 8192:8704], p[:, 8704:]
         Wk, pool, it, B, n = W['k/qsa'], self.pool.t, st.itail[:, li], st.B, st.n
+        if PROF:
+            self.K.common.prof_mark('dense')
         fused = st.decode and n == 1 and not verify  # write() also commits the tail
         K.write(kr, v, iqk[:, 512:], cos, sin, Wk, pool, li, st.tbl, st.P0, it, st.irope, st.slots,
                 st.irope if fused else None, trow=st.slots)  # (tbl rows by slot)
+        if PROF:
+            self.K.common.prof_mark('qsa_write')
         ng = st.ng if st.decode else (st.last + 1) // GROUP
         sel = K.select(iqk[:, :512], cos, sin, Wk, pool, li, st.tbl, st.P0, n, ng=ng, trow=st.slots) \
             if ng > K.TOPK else None
         o = K.attention(qg, cos, sin, Wk, pool, li, st.tbl, st.P0, n, sel=sel,
                         dense=not st.decode and st.last <= K.DENSE_MAX, trow=st.slots)
+        if PROF:
+            self.K.common.prof_mark('attn')
         if not verify and not fused:
             K.commit_tail(it, st.irope_next, st.slots, iqk.view(B, n, -1)[:, :, 512:], cos.view(B, n, -1),
                           sin.view(B, n, -1), st.P0)
-        return self._edited(W, a + 'o_proj.weight', g(o, W[a + 'o_proj.weight']))
+        o = self._edited(W, a + 'o_proj.weight', g(o, W[a + 'o_proj.weight']))
+        if PROF:
+            self.K.common.prof_mark('dense')
+        return o
 
     def _k_moe(self, W, layer, x):
         """moe on the kernel path: router | shared expert gate in one GEMM, kernels/moe.py routed experts, the shared
@@ -751,13 +780,20 @@ class Model:
             y, wts, *sh = K.moe.route_pairs(x, lg[:, :256], self.E[layer].k, s9)
         else:
             lg = g(x, W['k/router'])
+            if PROF:
+                K.common.prof_mark('dense')
             idx, wts = K.moe.route(lg[:, :256])
             y, wts = K.moe.moe(x, idx, wts, self.E[layer].k), None
         sh = sh[0] if sh else g(K.common.silu_mul(g(x, gu) if hg is None else hg), dn)
+        if PROF:
+            K.common.prof_mark('dense')
         ed = [W.get('edit/' + n) for n in ('mlp.experts.down_proj', s + 'down_proj.weight')]
         if layer > 0 and wts is not None and ed == [None, None]:
             return y, wts, sh, lg[:, 256]
-        return K.common.moe_out(y, wts, sh, lg[:, 256], *(e and (e['B'], e['s']) for e in ed))
+        out = K.common.moe_out(y, wts, sh, lg[:, 256], *(e and (e['B'], e['s']) for e in ed))
+        if PROF:
+            K.common.prof_mark('glue')
+        return out
 
     @staticmethod
     def _tail_rope(s, cos, sin, T):
