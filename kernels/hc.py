@@ -51,8 +51,17 @@ def _down_kernel(x_ptr, y_ptr, inj_ptr, xo_ptr, nw_ptr, wd_ptr, sd_ptr, wi_ptr, 
     acc = tl.zeros([BT, BN], tl.float32)
     gi = tl.zeros([BT, 16], tl.float32)
     k_lo = (sk % KS) * (_D // KS)
-    prefetch_l2(wd_ptr + n * (4 * _D) + s * _D + k_lo, _D // KS, 256)
+    PRE: tl.constexpr = KS * BK == _D  # decode: one K step, its weights load before the wait (static; overlaps the
+    if PRE:  # previous kernel; the inject rows masked off outside nb 0)
+        wp = tl.load(wd_ptr + n[:, None] * (4 * _D) + s * _D + k_lo + k[None, :])
+        wip = tl.load(wi_ptr + j[:, None] * (4 * _D) + s * _D + k_lo + k[None, :],
+                      mask=(j + nb * 16 < (4 if HAS_I else 0))[:, None], other=0.)  # rows 0..3, in nb 0 only
+    else:
+        wp = tl.zeros([BN, BK], wd_ptr.dtype.element_ty)
+        wip = tl.zeros([16, BK], wi_ptr.dtype.element_ty)
+        prefetch_l2(wd_ptr + n * (4 * _D) + s * _D + k_lo, _D // KS, 256)
     gdc_wait()
+    gdc_launch_dependents()  # (after the wait: one grid ahead at most)
     for k0 in range(k_lo, k_lo + _D // KS, BK):
         col = s * _D + k0 + k
         xv = tl.load(x_ptr + t[:, None] * (4 * _D) + col[None, :], mask=tm2, other=0.).to(tl.float32)
@@ -72,13 +81,13 @@ def _down_kernel(x_ptr, y_ptr, inj_ptr, xo_ptr, nw_ptr, wd_ptr, sd_ptr, wi_ptr, 
                          mask=tm[:, None])
         ss += tl.sum(xv * xv, 1)
         xw = to_bf16(xv * (1.0 + tl.load(nw_ptr + col).to(tl.float32))[None, :])
-        w = tl.load(wd_ptr + n[:, None] * (4 * _D) + col[None, :]).to(tl.bfloat16)
-        acc = mma(xw, tl.trans(w), acc)
+        w = wp if PRE else tl.load(wd_ptr + n[:, None] * (4 * _D) + col[None, :])
+        acc = mma(xw, tl.trans(w.to(tl.bfloat16)), acc)
         if HAS_I:
             if nb == 0:
-                wi = tl.load(wi_ptr + j[:, None] * (4 * _D) + col[None, :], mask=(j < 4)[:, None], other=0.)
+                wi = wip if PRE else tl.load(wi_ptr + j[:, None] * (4 * _D) + col[None, :], mask=(j < 4)[:, None],
+                                             other=0.)
                 gi = mma(xw, tl.trans(wi.to(tl.bfloat16)), gi)
-    gdc_launch_dependents()
     acc = acc * tl.load(sd_ptr + n)[None, :]
     row = part_ptr + (sk * T + t[:, None]) * _NP
     tl.store(row + n[None, :], acc, mask=tm[:, None])
@@ -124,9 +133,9 @@ def _inject(part_ptr, ss_ptr, io_ptr, T, t, tm, KS: tl.constexpr):
 
 
 @triton.jit
-def _up_stream(acc, h, w, su, xv, nw, ssq, q, s: tl.constexpr, KS: tl.constexpr):
+def _up_stream(acc, p, su, xv, nw, ssq, q, s: tl.constexpr, KS: tl.constexpr):
     rstd = tl.rsqrt(tl.sum(tl.where(q[None, :] // KS == s, ssq, 0.), 1) / _D + 1e-6)
-    m = sigmoid(mma(h, tl.trans(w.to(tl.bfloat16)), tl.zeros(acc.shape, tl.float32)) * su[None, :])
+    m = sigmoid(p * su[None, :])
     xn = xv.to(tl.float32) * rstd[:, None] * (1.0 + nw.to(tl.float32))[None, :]
     return acc + m * xn
 
@@ -134,24 +143,23 @@ def _up_stream(acc, h, w, su, xv, nw, ssq, q, s: tl.constexpr, KS: tl.constexpr)
 @triton.jit
 def _up_kernel(h_ptr, ss_ptr, x_ptr, nw_ptr, wu_ptr, su_ptr, a_ptr, sa, T, KS: tl.constexpr, BT: tl.constexpr,
                BN: tl.constexpr):
-    """Weights are loaded before the wait (this launches while the down kernel's tail runs), then every activation
-    load is issued before the math: one memory round trip after the wait, not one per stream (sm_120 A/B, decode:
-    about -1.3 us per mix with the masked rows below)."""
+    """The 4 streams' weights are one [4 BN, R] load before the wait (this launches as soon as the down kernel passes
+    its wait; 4 separate loads were serialized by their shared-memory layout changes, one DRAM round trip each), one
+    product [BT, 4 BN] (the same K order per element, so the same bits). Every activation load precedes the math."""
     cb = tl.program_id(0)
     t = tl.program_id(1) * BT + tl.arange(0, BT)
     tm2 = (t < T)[:, None]  # (masked rows, not clamped: duplicate addresses were slower)
     r = tl.arange(0, _R)
     q = tl.arange(0, 4 * KS)
     c = cb * BN + tl.arange(0, BN)
-    w0 = tl.load(wu_ptr + (0 * _D + c[:, None]) * _R + r[None, :])
-    w1 = tl.load(wu_ptr + (1 * _D + c[:, None]) * _R + r[None, :])
-    w2 = tl.load(wu_ptr + (2 * _D + c[:, None]) * _R + r[None, :])
-    w3 = tl.load(wu_ptr + (3 * _D + c[:, None]) * _R + r[None, :])
+    c4 = tl.reshape(tl.arange(0, 4)[:, None] * _D + c[None, :], [4 * BN])  # stream-major rows of the 4 streams
+    w = tl.load(wu_ptr + c4[:, None] * _R + r[None, :])
     su0, su1, su2, su3 = (tl.load(su_ptr + 0 * _D + c), tl.load(su_ptr + 1 * _D + c), tl.load(su_ptr + 2 * _D + c),
                           tl.load(su_ptr + 3 * _D + c))
     n0, n1, n2, n3 = (tl.load(nw_ptr + 0 * _D + c), tl.load(nw_ptr + 1 * _D + c), tl.load(nw_ptr + 2 * _D + c),
                       tl.load(nw_ptr + 3 * _D + c))
     gdc_wait()
+    gdc_launch_dependents()
     ssq = tl.load(ss_ptr + t[:, None] * (4 * KS) + q[None, :], mask=tm2, other=0.)  # [BT, 4 * KS] (nb 0's copy)
     h = tl.load(h_ptr + t[:, None] * _R + r[None, :], mask=tm2, other=0.)
     xr = x_ptr + t[:, None] * (4 * _D) + c[None, :]
@@ -159,12 +167,16 @@ def _up_kernel(h_ptr, ss_ptr, x_ptr, nw_ptr, wu_ptr, su_ptr, a_ptr, sa, T, KS: t
     x1 = tl.load(xr + 1 * _D, mask=tm2, other=0.)
     x2 = tl.load(xr + 2 * _D, mask=tm2, other=0.)
     x3 = tl.load(xr + 3 * _D, mask=tm2, other=0.)
+    p = mma(h, tl.trans(w.to(tl.bfloat16)), tl.zeros([BT, 4 * BN], tl.float32))
+    p = tl.reshape(tl.permute(tl.reshape(p, [BT, 4, BN]), (0, 2, 1)), [BT, BN, 2, 2])  # [.., stream // 2, stream % 2]
+    pe, po = tl.split(p)
+    p0, p2 = tl.split(pe)
+    p1, p3 = tl.split(po)
     acc = tl.zeros([BT, BN], tl.float32)
-    acc = _up_stream(acc, h, w0, su0, x0, n0, ssq, q, 0, KS)
-    acc = _up_stream(acc, h, w1, su1, x1, n1, ssq, q, 1, KS)
-    acc = _up_stream(acc, h, w2, su2, x2, n2, ssq, q, 2, KS)
-    acc = _up_stream(acc, h, w3, su3, x3, n3, ssq, q, 3, KS)
-    gdc_launch_dependents()
+    acc = _up_stream(acc, p0, su0, x0, n0, ssq, q, 0, KS)
+    acc = _up_stream(acc, p1, su1, x1, n1, ssq, q, 1, KS)
+    acc = _up_stream(acc, p2, su2, x2, n2, ssq, q, 2, KS)
+    acc = _up_stream(acc, p3, su3, x3, n3, ssq, q, 3, KS)
     tl.store(a_ptr + t[:, None] * sa + c[None, :], to_bf16(acc / 4), mask=tm2)
 
 
