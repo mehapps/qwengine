@@ -138,8 +138,12 @@ def timings(st):
 
 class Outbox:
     """Scheduler thread -> event loop: messages queue here and one call_soon_threadsafe delivers all that piled up (one
-    loop wake per burst, e.g. a decode step's deltas of every request, not one per token). Order is kept."""
+    loop wake per burst, e.g. a decode step's deltas of every request, not one per token). Order is kept.
+    While hold is set (the scheduler between a decode step's sync and the next step's graph launch) the wake waits for
+    flush(), which the Decoder calls right after its launch: woken earlier, the loop thread takes the GIL whenever the
+    host prep releases it (a torch copy, a syscall) and the GPU idles behind the SSE work."""
     boxes = weakref.WeakKeyDictionary()  # loop -> Outbox
+    hold, pending = False, set()  # pending: boxes with a held wake
 
     def __init__(self, loop):
         self.loop, self.items, self.lock = loop, [], threading.Lock()
@@ -153,7 +157,29 @@ class Outbox:
             self.items.append((q, m))
             first = len(self.items) == 1
         if first:
-            self.loop.call_soon_threadsafe(self.drain)
+            if Outbox.hold:
+                Outbox.pending.add(self)
+            else:
+                self.loop.call_soon_threadsafe(self.drain)
+
+    @classmethod
+    def flush(cls):
+        """The held wakes go out (never raises: it runs inside a decode step)."""
+        while cls.pending:
+            try:
+                box = cls.pending.pop()
+            except KeyError:  # (emptied meanwhile)
+                return
+            try:
+                box.loop.call_soon_threadsafe(box.drain)
+            except Exception:  # (a closed loop: its client is gone)
+                pass
+
+    @classmethod
+    def release(cls):
+        """hold off, held wakes out (before anything but a decode step: prefill chunks, admission, idle)."""
+        cls.hold = False
+        cls.flush()
 
     def drain(self):
         with self.lock:
@@ -187,6 +213,8 @@ class Scheduler:
         self.dend = 0.0          # end of the last decode step if nothing else ran since (decode_gap_s)
         self.jobs = []           # (fn, result list, event): run on this thread between steps (QW_BENCH)
         _instrument(eng)
+        if getattr(eng, 'dec', None) is not None:
+            eng.dec.on_launch = Outbox.flush
         threading.Thread(target=self._worker, daemon=True).start()
 
     def submit(self, req):
@@ -216,10 +244,14 @@ class Scheduler:
                 time.sleep(0.5)
 
     def _iterate(self):
+        if not self.running():  # (the last decode step's deltas / ends: nothing will launch to flush them)
+            Outbox.release()
         with self.cv:
             while not self.heap and not self.running() and not self.jobs:
                 self.cv.wait()
             jobs, self.jobs = self.jobs, []
+        if jobs:
+            Outbox.release()
         for fn, box, ev in jobs:
             try:
                 box.append(fn())
@@ -284,6 +316,7 @@ class Scheduler:
     def _start(self, r):
         """-> None if r is now the prefill (or failed and ended), else the NoRoom it got."""
         global _cur
+        Outbox.release()
         t0, _cur, tm = time.time(), r, _tm(r)
         try:
             self.eng.start(r)
@@ -323,6 +356,7 @@ class Scheduler:
 
     def _preempt(self, r):
         global _cur
+        Outbox.release()
         _cur = r
         try:
             if r.cancel.is_set():  # the client is gone: free it, don't park anything for a rerun that won't come
@@ -356,6 +390,7 @@ class Scheduler:
             M['decode_step_s'] += self.dend - t0
             self.td += self.dend - t0
         else:
+            Outbox.release()
             self._prefill(pf, min(MIX_CHUNK, self.eng.chunk) if dec and not small else self.eng.chunk)
             self.tp += time.time() - t0
             self.dend = 0.0
@@ -397,11 +432,14 @@ class Scheduler:
 
     def _decode(self, dec):
         t0 = time.time()
+        # this step's deltas wake the loop after the next launch (or the next release); only the Decoder flushes
+        Outbox.hold = getattr(self.eng, 'dec', None) is not None
         try:
             self.eng.decode_step(dec)
         except Exception as e:  # (OutOfMemory: the whole batch fails with 503)
             for r in dec:
                 self._fail(r, e)
+            Outbox.release()
             return
         dt = time.time() - t0
         for r in dec:  # a slow step = graph capture after a decoder re-alloc, a spill, ...

@@ -143,3 +143,28 @@ def test_table_gather_paths():
         want = np.stack([table.shards[r // table.per_shard][r % table.per_shard] for r in rows.tolist()])
         table.prefetch(rows)
         assert (table.gather(rows) == want).all()
+
+
+def test_table_warm_maps_and_stops_hints():
+    """warm() (on 2 shards here) caches + maps the rows and turns the small gathers' hints off; unhinted gathers return
+    the same bytes; a slow small gather turns hints back on for HINTS gathers."""
+    import threading
+    import time
+    import numpy as np
+    table = ple.Table(MODEL)
+    assert table.hint > 0
+    table.fd, table.base, table.mm, table.shards = table.fd[:2], table.base[:2], table.mm[:2], table.shards[:2]
+    table.warm()
+    next(t for t in threading.enumerate() if t.name == 'ple-warm').join()
+    assert table.hint == 0
+    rows = np.random.default_rng(1).integers(0, 2 * table.per_shard, 16)
+    want = np.stack([table.shards[r // table.per_shard][r % table.per_shard] for r in rows.tolist()])
+    assert (table.gather(rows) == want).all() and table.hint == 0
+    clock, t = time.perf_counter, iter([0.0, 1.0])
+    time.perf_counter = lambda: next(t)  # this gather "takes" 1 s
+    try:
+        assert (table.gather(rows) == want).all()
+    finally:
+        time.perf_counter = clock
+    assert table.hint == table.HINTS
+    assert (table.gather(rows) == want).all() and table.hint == table.HINTS - 1

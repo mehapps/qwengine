@@ -977,6 +977,7 @@ class Decoder:
         self.emb_np, self.cs = m.embed_w.view(torch.int16).numpy(), {}
         self.graphs, self.gpool, self.graph = {}, None, GRAPH and cuda
         self.ev = torch.cuda.Event() if cuda else None
+        self.on_launch = None  # called after each step's / verify's launch, before its sync
 
     def load(self, k, seq, bias=None, ban=None):
         """Slot k takes over sequence seq (state and page table copied in); sampler counts reset; bias = logit_bias
@@ -1141,6 +1142,8 @@ class Decoder:
             self._run(key)
         else:
             g.replay()
+        if self.on_launch is not None:  # (server: wake the event loop now, while the GPU runs, not during host prep)
+            self.on_launch()
         self.tok_h[:rows].copy_(self.tok[:rows], non_blocking=True)
         if lp:
             self.lp_h[:rows].copy_(self.lpo[:rows], non_blocking=True)

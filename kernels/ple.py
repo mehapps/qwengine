@@ -27,10 +27,12 @@ API
     commit_ids(ple_ids, slots, ids, counts=None); commit_hist(hist, slots, rows, counts=None)
                                     advance the state by counts[b] (default n) tokens / rows (rows [B, n, C]).
 """
+import ctypes
 import json
 import mmap
 import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -43,6 +45,7 @@ from .common import PDL, gdc_launch_dependents, gdc_wait
 
 EOS = 248044
 D, C = 2048, 8192
+MADV_POPULATE_READ = 22  # (Linux >= 5.14)
 
 
 @triton.jit
@@ -81,14 +84,17 @@ def ngram(ids, ple_ids, slots, mult, sizes, offsets):
 class Table:
     """The FP8 n-gram table as mmapped shards (equal row counts, as stored), gathered on the CPU. Cold rows are random
     4 KB reads: an SSD only gets near its IOPS with many in flight, so a big gather is split over IO threads and a small
-    one (decode) first hints every row's page with POSIX_FADV_WILLNEED (QD1: ~2 ms per 16 cold rows; hinted: ~0.5)."""
+    one (decode) first hints every row's page with POSIX_FADV_WILLNEED (QD1: ~2 ms per 16 cold rows; hinted: ~0.5).
+    The hints cost ~0.8 us per row, so once warm() has cached and mapped the whole table they stop (self.hint = 0), and
+    come back for the next HINTS small gathers after a slow one (an evicted page)."""
 
     IO_THREADS = 32  # blocked on the SSD, not on a core
+    HINTS = 1024
 
     def __init__(self, model_dir, prefix='model.language_model.layers.1.ple.ple_embedding.ngram_embedding.'):
         with open(os.path.join(model_dir, 'model.safetensors.index.json')) as f:
             wmap = json.load(f)['weight_map']
-        self.shards, self.fd, self.base, maps, fds = [], [], [], {}, {}
+        self.shards, self.fd, self.base, self.mm, maps, fds = [], [], [], [], {}, {}
         for i in range(sum(1 for k in wmap if k.startswith(prefix + 'shard_'))):
             name = f'{prefix}shard_{i}.weight'
             path = os.path.join(model_dir, wmap[name])
@@ -102,9 +108,11 @@ class Table:
             self.shards.append(mm[8 + hlen + a:8 + hlen + z].reshape(meta['shape']).view(np.ndarray))
             self.fd.append(fds.setdefault(path, os.open(path, os.O_RDONLY)))
             self.base.append(8 + hlen + a)
+            self.mm.append(mm.ctypes.data)  # the file's map address (whole-file map: offset == file offset)
         for mm in maps.values():  # a miss reads its 4 KB page, not the default 128 KB around it (2.3x faster cold)
             mm._mmap.madvise(mmap.MADV_RANDOM)
         self.per_shard = self.shards[0].shape[0]
+        self.hint = 1 << 62  # small gathers left that hint their rows first
         self.io = ThreadPoolExecutor(self.IO_THREADS, 'ple-io')
         self.bg = ThreadPoolExecutor(1, 'ple-prefetch')
         name = prefix + 'weight_scale'
@@ -126,12 +134,17 @@ class Table:
         """rows: int64 numpy [N] -> uint8 numpy [N, 128] (the e4m3 bytes)."""
         out = np.empty((len(rows), 128), np.uint8)
         if len(rows) <= 1024:
+            t0 = time.perf_counter()
             shard, local = np.divmod(rows, self.per_shard)
             sl = list(zip(shard.tolist(), local.tolist()))
-            for s, r in sl:
-                os.posix_fadvise(self.fd[s], self.base[s] + r * 128, 128, os.POSIX_FADV_WILLNEED)
+            if self.hint > 0:
+                self.hint -= 1
+                for s, r in sl:
+                    os.posix_fadvise(self.fd[s], self.base[s] + r * 128, 128, os.POSIX_FADV_WILLNEED)
             for i, (s, r) in enumerate(sl):  # (per row: _copy's per-shard masks cost ~4x this at decode sizes)
                 out[i] = self.shards[s][r]
+            if time.perf_counter() - t0 > 1e-4 + 2e-6 * len(rows):  # (cached: ~0.5 us per row; an SSD read ~80 us)
+                self.hint = max(self.hint, self.HINTS)
         else:
             list(self.io.map(lambda ix: self._copy(rows, out, ix), np.array_split(np.argsort(rows), 64)))
         return out
@@ -141,13 +154,24 @@ class Table:
 
     def warm(self):
         """Read the whole table into the page cache in the background (after startup, which evicts it): a cold row
-        costs a decode step ~0.5 ms, and new text keeps hitting cold rows (measured 235 vs 271 tok/s)."""
+        costs a decode step ~0.5 ms, and new text keeps hitting cold rows (measured 235 vs 271 tok/s). Each chunk read
+        is then mapped into this process (MADV_POPULATE_READ, page-table entries only: the pages are cached by then):
+        a row's first touch otherwise takes a minor fault, ~3.5 us, i.e. ~50 us per decoded token (16 rows) on new
+        n-grams (measured 56 vs 6 us per 16 rows). Costs ~40 MB of page tables; the cached pages count as RssFile."""
         def run():  # (a plain read: POSIX_FADV_WILLNEED over the whole range was a no-op here)
             buf = memoryview(bytearray(1 << 20))  # (1 MB: a decode miss queues behind one small read)
+            # (ctypes drops the GIL for the call; mmap.madvise holds it, stalling the decode thread up to 5 ms)
+            madvise = ctypes.CDLL(None, use_errno=True).madvise
+            madvise.argtypes, pop = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int], True
             for s, fd in enumerate(self.fd):
                 a, n = self.base[s], self.shards[s].nbytes
                 for off in range(a, a + n, len(buf)):
-                    os.preadv(fd, [buf[:min(len(buf), a + n - off)]], off)
+                    k = min(len(buf), a + n - off)
+                    os.preadv(fd, [buf[:k]], off)
+                    if pop:  # (page-aligned start; an older kernel says EINVAL: stop trying)
+                        pop = madvise(self.mm[s] + (off & ~4095), off + k - (off & ~4095), MADV_POPULATE_READ) == 0
+            if pop:  # every row cached and mapped: small gathers stop hinting
+                self.hint = 0
         threading.Thread(target=run, name='ple-warm', daemon=True).start()
 
 
