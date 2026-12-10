@@ -18,9 +18,9 @@ Triton for one RTX 5090 (sm_120, 32 GB). It serves an OpenAI-compatible API: `/v
 - Optional runtime weight edit (`QWEN_EDIT`): applies a low-rank output projection such as OpenUncensored's
   abliteration (`edit.pt`) on top of the quantized weights, exactly and without requantizing
 
-Speed on one 5090: ~280 tok/s single-stream decode at short context, ~260-270 at 128k, ~240-260 at 1M, ~760 tok/s
-aggregate at batch 4; prefill ~14-15k tok/s up to 534k, a ~960k-token prompt in ~71 s; DFlash2 speculative decoding up
-to ~1.9x on code. Full
+Speed on one 5090: ~310 tok/s single-stream decode at short context (spec off), ~285 at 128k, ~240-260 at 1M; with
+DFlash2 speculative decoding on code ~980 tok/s for one request and ~1,200-1,300 / ~1,450-1,550 / ~1,630-1,650 tok/s
+aggregate for 2 / 3 / 4 concurrent requests; prefill ~14-15k tok/s up to 534k, a ~960k-token prompt in ~71 s. Full
 numbers in [BENCHMARKS.md](BENCHMARKS.md).
 
 Status: runs in production on one machine. Tuned for one GPU model; expect work to run elsewhere.

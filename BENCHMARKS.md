@@ -12,6 +12,8 @@ Scripts: `tests/gpu_profile.py`, `tests/gpu_window_a.py`, `tests/gpu_window_b.py
 
 | case | tok/s |
 |---|---|
+| 1 request, short context, HTTP, spec off (12-10) | 310–311 |
+| 1 request after a 134k prompt, HTTP, spec off (12-10) | 284 |
 | 1 request, short context, HTTP, spec off (12-09 late) | 280–288 |
 | 1 request after a 134k prompt, HTTP, spec off (12-09 late) | 248–260 |
 | batch of 2 / 3 / 4, aggregate (12-09 late) | 473–478 / 623–637 / 763–777 |
@@ -56,6 +58,30 @@ equals eager decode token for token.
 
 | prompt | spec off | spec on | tokens / verify step | drafts kept |
 |---|---|---|---|---|
+| code (320 tokens) | 319 tok/s | 981 tok/s (3.07x) | 4.78 | 74% |
+| prose (148 tokens) | 310 tok/s | 457 tok/s (1.47x) | 1.97 | 43% |
+| tools offered, `tool_choice` auto (65 tokens) | 316 tok/s | 509 tok/s (1.61x) | 2.50 | 44% |
+| json_schema, greedy (77 tokens) | 320 tok/s | 498 tok/s (1.56x) | 2.20 | 60% |
+| json_schema, seeded T 0.8 (88 tokens) | 288 tok/s | 478 tok/s (1.66x) | 2.38 | 62% |
+| forced tool call (56 tokens) | 313 tok/s | 542 tok/s (1.73x) | 2.67 | 51% |
+| presence_penalty 1.5, seeded T 0.7 (320 tokens) | 288 tok/s | 387 tok/s (1.34x) | 4.16 | 63% |
+| logprobs, top 3 (200 tokens) | 316 tok/s | 1009 tok/s (3.19x) | 5.00 | 75% |
+
+Measured 2026-12-10 (canary on the production server, then shipped; all outputs identical spec on/off). The code row
+repeated 6 times on one server: 978-980 tok/s after the first (881, cold). Changes since the table below: the drafter
+backbone in FP8 (`QW_DRAFT_FP8`, drafts measured equal in acceptance), its head scoring a 98k-token subset plus the
+prompt's tokens (`QW_DRAFT_VOCAB`; full head for text outside it), fused drafter kernels with PDL (round GPU time
+~0.85 -> ~0.45 ms); no host sync after each verify (CUDA-event timing), a faster gate (~117 -> ~29 us of host Python per
+round); the commit replay chained on the device after the verify (accepted count computed on the GPU) and the next
+drafter round launched before the host's accept/stream work; the DeltaNet commit without outputs and a faster multi-row
+DeltaNet verify (T = 8: 11.5 -> 8.6 us/layer); NVFP4 dequant through the hardware convert (MoE T = 6: 43 -> 32 us/layer);
+PLE prefetch hints re-armed for 16 gathers instead of 1024; and the gate's per-width cost capped at its curve (a single
+slow early sample used to price widths 1-6 at ~2x for the server's lifetime, a per-restart -3..-7%).
+
+Earlier (2026-12-09 late):
+
+| prompt | spec off | spec on | tokens / verify step | drafts kept |
+|---|---|---|---|---|
 | code (320 tokens) | 287 tok/s | 667 tok/s (2.32x) | 4.78 | 74% |
 | prose (148 tokens) | 282 tok/s | 325 tok/s (1.15x) | 1.48 | 44% |
 | tools offered, `tool_choice` auto (65 tokens) | 291 tok/s | 346 tok/s (1.19x) | 1.55 | 48% |
@@ -85,6 +111,26 @@ verify (a stopping rule over widths 1..7) from learned costs, in plain steps (~3
 samples taken while a CUDA graph was captured are not learned. It keeps speculation from being slower than plain
 decode. On real traffic (first ~8 h after the change) it averaged ~3.8 tokens per round. Batched steps run plain.
 `QW_SPEC=0` turns it off.
+
+## Speculation with concurrent requests (2026-12-10)
+
+Up to 4 decoding requests now speculate together: one batched drafter round, one verify of B x n rows (B x n <= 16, so
+every kernel keeps the T <= 16 configuration whose rows equal each row alone), one commit. A request with `spec: false`
+rides along with no drafts. Aggregate decode tok/s on distinct code prompts, greedy (sum of each request's
+(tokens - 1) / decode time; 1-4 concurrent "write a Python function that ..." prompts, 384 tokens),
+3 runs each, canary on the production server:
+
+| concurrent requests | before (spec off when > 1) | now |
+|---|---|---|
+| 1 | 667-677 (spec on) | 924-1012 (code row alone: 978-980) |
+| 2 | 465-475 | 1222-1327 |
+| 3 | 630-642 | 1472-1558 |
+| 4 | 763-774 | 1636-1655 |
+
+Outputs of every request equal the same group decoded with `spec: false` (tests/gpu_spec.py step 3: code, json_schema,
+seeded + presence + logprobs, min_tokens and a `spec: false` request in every rotation at B = 2, 3, 4). Two requests
+arriving 0.15-0.5 s apart: 1183-1691 summed; a code request next to one the drafter cannot help: 1138-1143. The
+decode_http batch rows (story prompts, now speculating): 604 / 765 / 953 at B = 2 / 3 / 4.
 
 ## Concurrency (`tests/gpu_concurrency.py`, batch of up to 4)
 
