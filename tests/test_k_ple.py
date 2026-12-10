@@ -145,6 +145,44 @@ def test_table_gather_paths():
         assert (table.gather(rows) == want).all()
 
 
+def test_table_small_gather_edges():
+    """The small gather (one fancy index over every shard) returns each row's bytes: the first and last row of the
+    first, a middle and the last shard, duplicates, hinted or not; an empty gather is [0, 128]."""
+    import numpy as np
+    table = ple.Table(MODEL)
+    S, P = len(table.shards), table.per_shard
+    rows = np.array([0, P - 1, P, (S // 2) * P + 5, S * P - 1, S * P - 1, 0], np.int64)
+    want = np.stack([table.shards[r // P][r % P] for r in rows.tolist()])
+    for hint in (1, 0):
+        table.hint = hint
+        got = table.gather(rows)
+        assert got.shape == (len(rows), 128) and got.dtype == np.uint8 and (got == want).all()
+    assert table.gather(np.zeros(0, np.int64)).shape == (0, 128)
+
+
+def test_host_ngram_rows_match_ref():
+    """model.ngram_rows / ngram_rows_multi (the decode host's numpy hash; torch or numpy constants) == ref.ngram_rows,
+    continuing a context across calls, through EOS runs, int64 wrap-around multipliers."""
+    import numpy as np
+    import model
+    gen = torch.Generator().manual_seed(3)
+    mult, sizes, offsets = consts(gen)
+    ids = torch.randint(0, 248320, (60,), generator=gen)
+    ids[[0, 4, 11, 12, 30, 31, 32, 59]] = EOS
+    want = ref.ngram_rows(ids, mult, sizes, offsets)
+    L = ids.tolist()
+    for c in ((mult, sizes, offsets), [t.numpy() for t in (mult, sizes, offsets)]):
+        prev, got = (EOS, EOS), []
+        for a, z in ((0, 1), (1, 13), (13, 13), (13, 40), (40, 60)):
+            r, prev = model.ngram_rows(L[a:z], prev, *c)
+            got.append(r)
+        assert torch.equal(torch.cat(got), want)
+        rows, after = model.ngram_rows_multi([L[:7], L[7:30], L[30:]], [(EOS, EOS)] + [
+            model.ngram_rows(L[:z], (EOS, EOS), *c)[1] for z in (7, 30)], *c)
+        assert np.array_equal(rows, want.numpy())
+        assert after[2][-1] == model.ngram_rows(L, (EOS, EOS), *c)[1]
+
+
 def test_table_warm_maps_and_stops_hints():
     """warm() (on 2 shards here) caches + maps the rows and turns the small gathers' hints off; unhinted gathers return
     the same bytes; a slow small gather turns hints back on for HINTS gathers."""

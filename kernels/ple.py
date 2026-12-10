@@ -89,7 +89,8 @@ class Table:
     come back for the next HINTS small gathers after a slow one (an evicted page)."""
 
     IO_THREADS = 32  # blocked on the SSD, not on a core
-    HINTS = 1024
+    HINTS = 16  # (replayed real verifies, ~16 of 128 rows cold: 16 hints mean ~105 us per gather, 1024 ~175: hinting
+    # ~90% of gathers at ~0.7 us per row cost more than the cold rows it sped up; 8..32 measure the same)
 
     def __init__(self, model_dir, prefix='model.language_model.layers.1.ple.ple_embedding.ngram_embedding.'):
         with open(os.path.join(model_dir, 'model.safetensors.index.json')) as f:
@@ -112,6 +113,14 @@ class Table:
         for mm in maps.values():  # a miss reads its 4 KB page, not the default 128 KB around it (2.3x faster cold)
             mm._mmap.madvise(mmap.MADV_RANDOM)
         self.per_shard = self.shards[0].shape[0]
+        # every shard as one numpy gather: a read-only view of 128-byte items at every byte address from the lowest
+        # shard to the highest (only rows are ever read; the gaps between the file maps are never touched), so a small
+        # gather is one fancy index (~0.05 us per row vs ~0.5 for a per-row copy loop)
+        lo = min(a.ctypes.data for a in self.shards)
+        span = max(a.ctypes.data + a.nbytes for a in self.shards) - lo
+        self.off = np.array([a.ctypes.data - lo for a in self.shards], np.int64)
+        self.flat = np.asarray(type('Raw', (), {'__array_interface__': dict(
+            data=(lo, True), shape=(span - 127,), strides=(1,), typestr='|V128', version=3)})())
         self.hint = 1 << 62  # small gathers left that hint their rows first
         self.io = ThreadPoolExecutor(self.IO_THREADS, 'ple-io')
         self.bg = ThreadPoolExecutor(1, 'ple-prefetch')
@@ -132,20 +141,19 @@ class Table:
 
     def gather(self, rows):
         """rows: int64 numpy [N] -> uint8 numpy [N, 128] (the e4m3 bytes)."""
-        out = np.empty((len(rows), 128), np.uint8)
         if len(rows) <= 1024:
             t0 = time.perf_counter()
             shard, local = np.divmod(rows, self.per_shard)
-            sl = list(zip(shard.tolist(), local.tolist()))
             if self.hint > 0:
                 self.hint -= 1
-                for s, r in sl:
+                for s, r in zip(shard.tolist(), local.tolist()):
                     os.posix_fadvise(self.fd[s], self.base[s] + r * 128, 128, os.POSIX_FADV_WILLNEED)
-            for i, (s, r) in enumerate(sl):  # (per row: _copy's per-shard masks cost ~4x this at decode sizes)
-                out[i] = self.shards[s][r]
+            # (self.off[shard] bounds-checks the shard; local is in [0, per_shard) by divmod)
+            out = self.flat[self.off[shard] + local * 128].view(np.uint8).reshape(-1, 128)  # (np.take copies flat)
             if time.perf_counter() - t0 > 1e-4 + 2e-6 * len(rows):  # (cached: ~0.5 us per row; an SSD read ~80 us)
                 self.hint = max(self.hint, self.HINTS)
         else:
+            out = np.empty((len(rows), 128), np.uint8)
             list(self.io.map(lambda ix: self._copy(rows, out, ix), np.array_split(np.argsort(rows), 64)))
         return out
 
@@ -257,6 +265,23 @@ def commit_ids(ple_ids, slots, ids, counts=None):
     b1 = e.gather(1, (cnt + 1)[:, None])
     b0 = torch.where(b1 == EOS, EOS, e.gather(1, cnt[:, None]))
     ple_ids.index_copy_(0, slots.long(), torch.cat([b0, b1], 1))
+
+
+@triton.jit(do_not_specialize=['n'])  # (one compile for every n)
+def _accepted_kernel(fed_ptr, smp_ptr, cnt_ptr, n, R: tl.constexpr):
+    i = tl.arange(0, R)
+    m = i < n - 1
+    f = tl.load(fed_ptr + 1 + i, mask=m, other=0)
+    s = tl.load(smp_ptr + i, mask=m, other=0)
+    tl.store(cnt_ptr, (tl.min(tl.where(m & (f != s), i, n - 1), 0) + 1).to(tl.int32))
+
+
+def accepted(fed, sampled, n, cnt):
+    """cnt[0] = spec.settle's emitted count of a verify of n rows, on the device: 1 + the leading drafts fed[1:n] equal
+    to the rows' samples sampled[:n - 1] (fed: the rows' tokens, anchor first). One launch, no host read: the commit
+    can queue behind its verify (model.Decoder.verify(commit=True))."""
+    assert 1 < n <= 16, n
+    _accepted_kernel[(1,)](fed, sampled, cnt, n, R=16, num_warps=1)
 
 
 def compile_cases():
