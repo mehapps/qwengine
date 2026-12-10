@@ -260,3 +260,69 @@ def test_graph_body_equals_eager_draft(setup):
     ids = df.gb.ids.clone()
     df._gbody('host')
     assert torch.equal(df.gb.ids, ids)
+    # the graph's one host read: the same outputs packed as fp64 [ids | conf | cand | q] (pk)
+    for sampled in (False, True):
+        df._gbody(sampled)
+        want = torch.cat((df.gb.ids.double(), df.gb.conf.double(), df.gb.cand.double().flatten(),
+                          df.gb.q.double().flatten()))
+        df.gb.pk = pk = torch.zeros(len(want), dtype=torch.float64)
+        df._gbody(sampled)
+        del df.gb.pk
+        assert torch.equal(pk, want), sampled
+
+
+def test_draft_batch_is_per_state_draft(setup):
+    """draft_batch (the torch path: a loop of draft()) gives each state its own draft(), greedy and seeded; the lane
+    helpers' torch paths (block conv, per-lane top-K limit / id map) equal the per-block calls."""
+    df = setup[0]
+    g = torch.Generator().manual_seed(11)
+    sts = []
+    for n in (40, 90, 300):
+        st = df.state()
+        df.extend(st, torch.randn(n, 5 * H, generator=g) * 3)
+        sts.append(st)
+    x0s, temps, noises = [9707, 31, 1234], [0.0, 0.8, 0.7], [None, (5, 41), (9, 91)]
+    got = df.draft_batch(sts, x0s, temps, noises, k=5)
+    for d, st, x0, t, nz in zip(got, sts, x0s, temps, noises):
+        e = df.draft(st, x0, 5, t, noise=nz)
+        assert d.ids == e.ids and torch.equal(d.q, e.q) and d.conf == e.conf
+    assert [d.ids for d in df.draft_batch(sts[:1], x0s[:1], temps[:1], noises[:1])] == [df.draft(sts[0], x0s[0]).ids]
+    y, delta, base = torch.randn(24, H, generator=g), torch.randn(24, 2, H // 16, generator=g), torch.randn(2, H)
+    assert torch.equal(df._conv(y, delta, base), torch.cat([df._conv(y[i:i + 8], delta[i:i + 8], base)
+                                                            for i in (0, 8, 16)]))
+    lg, ids = torch.randn(21, 500, generator=g), torch.randint(0, 10 ** 5, (3, 500), generator=g)
+    lim = torch.tensor([30, 100, 0])
+    u, j = dflash2.top(lg, (400, lim), ids)
+    for b in range(3):
+        ub, jb = dflash2.top(lg[b * 7:(b + 1) * 7], (400, lim[b]), ids[b])
+        assert torch.equal(u[b * 7:(b + 1) * 7], ub) and torch.equal(j[b * 7:(b + 1) * 7], jb)
+
+
+def test_capture_all_takes_full_head_twins():
+    """With the vocab-subset head on, capturing any drafter graph also captures its full-head twin (a wide request
+    never pays a capture mid-decode); 'fold' and the host-noise key have none; nothing is captured twice."""
+    df = object.__new__(dflash2.DFlash2)
+    df.sub, df.graphs = object(), {}
+    df._capture = lambda k: ('g', k)
+    for k in ((False, 'sub'), True, ('b', 3, True, True), ('b', 2, False, False), 'fold', 'host'):
+        df._capture_all(k)
+    assert set(df.graphs) == {(False, 'sub'), False, True, (True, 'sub'), ('b', 3, True, True), ('b', 3, True, False),
+                              ('b', 2, False, False), ('b', 2, False, True), 'fold', 'host'}
+    df.sub, df.graphs = None, {}
+    df._capture_all((False, 'sub'))
+    assert set(df.graphs) == {(False, 'sub')}
+
+
+def test_note_specials_are_not_foreign_text():
+    """dflash2.note's wide rule counts tokens outside the subset head, but not chat specials (every chat prompt has
+    ~7): two rare code tokens must not move a short-prompt request onto the full head."""
+    import chat
+    assert dflash2.SPECIAL == chat.FIRST_SPECIAL
+    df = object.__new__(dflash2.DFlash2)
+    df.sub = type('S', (), {'N': 98304})()
+    st = dflash2.State.__new__(dflash2.State)
+    st.extra, st.xset, st.nt, st.nx, st.wide = [], set(), 0, 0, False
+    df.note(st, [chat.FIRST_SPECIAL + i % 4 for i in range(7)] + list(range(50)) + [100000, 100001])
+    assert st.nx == 2 and not st.wide and len(st.extra) == 6  # (specials still get extra rows)
+    df.note(st, [100000 + i for i in range(9)])
+    assert st.wide
