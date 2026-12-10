@@ -128,7 +128,7 @@ def _pair_kernel(x_ptr, T, K, sx, w1_ptr, s1_ptr, y1_ptr, N1, sw1, sy1, w2_ptr, 
                    BT2, BN2, BK2)
 
 
-def tiles(T, N=1 << 20):
+def tiles(T, N=1 << 20, K=0):
     """(BT, BN, BK, num_warps[, num_stages]); BN < 16 = the GEMV kernel. Decode rows are weight-bandwidth bound (many
     narrow programs), prefill is MMA bound. T <= 16 picks the kernel by N only, never by T: spec verify (T = 2..16) and
     batched decode must give each row its T = 1 result bit for bit, and each kernel's row result is independent of T
@@ -136,10 +136,14 @@ def tiles(T, N=1 << 20):
     GEMV wins at every T for N <= 256 and at T <= 4 up to N = 640, but is 2-3x slower than the MMA at T = 16 for
     N >= 1024 (CUDA-core bound); the 16 x 32 x 256 MMA with 4 stages reads 1.2-1.4 TB/s at any T <= 16. Sweep
     2026-12-07: BK 128 / 3 stages for N >= 8192: DeltaNet qkv|z|a|b 18.0 -> 16.5 µs (1.41 -> 1.54 TB/s), QSA q|k|v
-    12.3 -> 12.0, lm_head and bf16 PLE even; bit-identical (the MMA k order doesn't depend on BK or BN)."""
+    12.3 -> 12.0, lm_head and bf16 PLE even; bit-identical (the MMA k order doesn't depend on BK or BN). 2026-12-10, in
+    a 40-layer decode graph: BN 16 for DeltaNet out / QSA o (2048 x 4096: 128 programs, not 64) -51 µs per T = 1 step,
+    -20 at T = 2, even at T = 4..8; every other bit-identical tile, and a deeper L2 prefetch, was even or slower."""
     if T <= 16:
         if N <= 640:
             return min(triton.next_power_of_2(T), 4), 4, 512, 4
+        if N <= 2048 and K >= 4096:
+            return 16, 16, 256, 4, 4
         return (16, 32, 128, 4, 3) if N >= 8192 else (16, 32, 256, 4, 4)
     if T <= 64:
         return 64, 64, 64, 4
@@ -150,7 +154,7 @@ def gemm(x, q, s=None, out=None, tile=None):
     T, K = x.shape
     N = q.shape[0]
     out = torch.empty(T, N, dtype=torch.bfloat16, device=x.device) if out is None else out
-    BT, BN, BK, nw, *st = tile or tiles(T, N)
+    BT, BN, BK, nw, *st = tile or tiles(T, N, K)
     BK = min(BK, K) if BN < 16 else BK
     assert K % BK == 0 and x.stride(1) == 1 and q.stride(1) == 1 and out.stride(1) == 1
     (_gemv_kernel if BN < 16 else _gemm_kernel)[(triton.cdiv(N, BN), triton.cdiv(T, BT))](
@@ -188,10 +192,11 @@ def gemm_pair(x, a, b, glu=False):
 
 
 def compile_cases():
-    for T, N in ((1, 256), (4, 256), (16, 256), (1, 2048), (16, 2048), (1, 12352), (64, 2048), (4096, 2048)):
-        BT, BN, BK, nw, *st = tiles(T, N)
+    for T, N, K in ((1, 256, 0), (4, 256, 0), (16, 256, 0), (1, 2048, 0), (16, 2048, 0), (1, 2048, 4096),
+                    (16, 2048, 4096), (1, 12352, 0), (64, 2048, 0), (4096, 2048, 0)):
+        BT, BN, BK, nw, *st = tiles(T, N, K)
         for w in ('*fp8e4nv', '*bf16'):
-            yield (f'fp8.gemm T={T} N={N} w={w[1:]}', _gemv_kernel if BN < 16 else _gemm_kernel,
+            yield (f'fp8.gemm T={T} N={N}{f" K={K}" if K else ""} w={w[1:]}', _gemv_kernel if BN < 16 else _gemm_kernel,
                    dict(x_ptr='*bf16', w_ptr=w, s_ptr='*fp32', y_ptr='*bf16', T='i32', N='i32', K='i32', sx='i32',
                         sw='i32', sy='i32'),
                    dict(HAS_S=w != '*bf16', BT=BT, BN=BN, BK=BK), dict(num_warps=nw, num_stages=st[0] if st else 3))
