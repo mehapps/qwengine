@@ -768,7 +768,8 @@ class Engine:
         37, 48 tokens, a `mix` chunk and 2 full chunks + 100 (past the dense-attention limit: indexer selection, group
         counts of both kinds, a short last chunk) cover every class; each decodes a greedy step, then sampled ones (the
         B = 1 graphs of both indexer buckets and both sampler variants). Batch sizes 2..SLOTS reuse those compiles and
-        are captured on first use. The prompts share no prefix (all prefill cold); nothing stays parked. -> seconds."""
+        are captured on first use. The prompts share no prefix (all prefill cold); nothing stays parked. Then
+        Model.warm_kernels: the variants only long contexts / rare samplers reach. -> seconds."""
         t0 = time.time()
         for n in sorted({1, 5, 16, 37, 48, mix, 2 * self.chunk + 100}):
             r = self.request(None, max_tokens=5, prompt_ids=[1000 + (n + i) % 5000 for i in range(n)], temperature=0,
@@ -812,6 +813,10 @@ class Engine:
             if self.spec.bspec:
                 self._warm_bspec(ones)
         self._unpark(list(self.parked), disk=False)
+        if self.model.K is not None:  # long-context / rare variants: their kernels directly, on throwaway inputs
+            t1 = time.time()
+            n = self.model.warm_kernels()
+            print(f'kernel warm-up: {n} kernels compiled or loaded in {time.time() - t1:.1f} s', flush=True)
         return time.time() - t0
 
     def _warm_bspec(self, ones):

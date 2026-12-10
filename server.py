@@ -26,6 +26,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 import chat
 import grammar
 from engine import BadRequest, NoRoom, OutOfMemory
+from model import JIT  # (Triton kernels compiled so far: one list, appended in place)
 
 SERVED = os.environ.get('QW_SERVED', 'qwen4-35b-a3b')
 NOROOM_S = float(os.environ.get('QW_NOROOM_S', 30))  # NoRoom with nothing running this long: fail instead
@@ -38,7 +39,8 @@ MIX_CHUNK = int(os.environ.get('QW_MIX_CHUNK', 2048))  # prefill chunk while dec
 SHORT_FIRST = os.environ.get('QW_SHORT_FIRST', '1') == '1'
 SHORT_MAX = int(os.environ.get('QW_SHORT_MAX', 16384))
 SHORT_MIX = int(os.environ.get('QW_SHORT_MIX', 8192))
-SLOW_S = float(os.environ.get('QW_SLOW_STEP_S', 0.25))  # a decode step this long is logged (graphs it captured)
+SLOW_S = float(os.environ.get('QW_SLOW_STEP_S', 0.25))  # a decode step this long is logged (graphs it captured, kernels
+#                                                       it compiled); a prefill chunk / start only if it did either
 PRIORITY = os.environ.get('QW_PRIORITY', '0') == '1'  # 0 (default): ignore request priority, all served in arrival order
 app = FastAPI()
 eng = None
@@ -48,7 +50,7 @@ M = dict(requests=0, preemptions=0, prompt_tokens=0, cached_tokens=0, completion
          # turn-latency breakdown (timing only; per request too, body `timings: true`, see _instrument / timings()):
          tokenize_s=0.0, queue_s=0.0, start_s=0.0, restore_s=0.0, disk_lookup_s=0.0, disk_state=0, disk_pages=0,
          disk_page_s=0.0, prefill_chunk_s=0.0, sync_write_s=0.0, sync_writes=0, decoder_allocs=0, decoder_alloc_s=0.0, solo_starts=0,
-         short_preemptions=0, slow_steps=0,
+         short_preemptions=0, slow_steps=0, slow_prefills=0, jit_compiles=0,
          last_ttft_s=0.0, last_queue_s=0.0, last_restore_s=0.0)
 _cur = None  # the request whose engine call runs on the scheduler thread now (timing attribution), else None
 
@@ -104,6 +106,16 @@ def _graphs(eng):
     """The decoder's and the drafter's graph dicts (keys only ever added: insertion order says which are new)."""
     sp = getattr(eng, 'spec', None)
     return [getattr(getattr(eng, 'dec', None), 'graphs', {}), getattr(getattr(sp, 'df', None), 'graphs', {})]
+
+
+def _mark(eng):
+    """The engine's compile / capture counts now (for _since)."""
+    return len(JIT), [len(g) for g in _graphs(eng)]
+
+
+def _since(eng, mark):
+    """(Triton kernels compiled or loaded from disk, [decoder, drafter graph keys captured]) since mark = _mark(eng)."""
+    return JIT[mark[0]:], [list(g)[n:] if len(g) >= n else '(cleared)' for g, n in zip(_graphs(eng), mark[1])]
 
 
 def _wrap_bd(bd):
@@ -325,7 +337,7 @@ class Scheduler:
         """-> None if r is now the prefill (or failed and ended), else the NoRoom it got."""
         global _cur
         Outbox.release()
-        t0, _cur, tm = time.time(), r, _tm(r)
+        t0, _cur, tm, mk = time.time(), r, _tm(r), _mark(self.eng)
         try:
             self.eng.start(r)
         except NoRoom as e:
@@ -336,6 +348,7 @@ class Scheduler:
         finally:
             _cur = None
             _add('start_s', time.time() - t0, r)
+            self._slow('request start', t0, mk)
         if 'queue_s' not in tm and 'submit' in tm:
             _add('queue_s', t0 - tm['submit'], r)
             M['last_queue_s'] = round(t0 - tm['submit'], 4)
@@ -403,9 +416,21 @@ class Scheduler:
             self.tp += time.time() - t0
             self.dend = 0.0
 
+    def _slow(self, what, t0, mk):
+        """Count the kernels compiled since mark mk; a call slower than SLOW_S that compiled or captured is logged
+        (a slow prefill chunk alone is normal: long contexts)."""
+        dt = time.time() - t0
+        M['jit_compiles'] += len(JIT) - mk[0]
+        if dt > SLOW_S:
+            k, new = _since(self.eng, mk)
+            if k or new != [[], []]:
+                M['slow_prefills'] += 1
+                print(f'slow {what} {dt:.2f} s; kernels compiled {k}; graphs captured: decoder {new[0]}, '
+                      f'drafter {new[1]}', flush=True)
+
     def _prefill(self, pf, n):
         global _cur
-        _cur, tm = pf, _tm(pf)
+        _cur, tm, t00, mk, a = pf, _tm(pf), time.time(), _mark(self.eng), getattr(pf, 'a', 0)
         try:
             t0 = time.time()
             try:
@@ -431,6 +456,7 @@ class Scheduler:
             return self._fail(pf, e)
         finally:
             _cur = None
+            self._slow(f'prefill chunk ({a}..{getattr(pf, "a", 0)} of {len(getattr(pf, "ids", ()))} tokens)', t00, mk)
         if getattr(pf, 'err', None) is not None:
             self._fail(pf, pf.err)
         elif pf.done:
@@ -442,7 +468,7 @@ class Scheduler:
         t0 = time.time()
         # this step's deltas wake the loop after the next launch (or the next release); only the Decoder flushes
         Outbox.hold = getattr(self.eng, 'dec', None) is not None
-        g0 = [len(g) for g in _graphs(self.eng)]
+        mk = _mark(self.eng)
         try:
             self.eng.decode_step(dec)
         except Exception as e:  # (OutOfMemory: the whole batch fails with 503)
@@ -451,12 +477,13 @@ class Scheduler:
             Outbox.release()
             return
         dt = time.time() - t0
+        M['jit_compiles'] += len(JIT) - mk[0]
         if dt > SLOW_S:  # (a mid-serving graph capture / kernel compile stalls every request in the batch)
             M['slow_steps'] += 1
-            new = [list(g)[n:] if len(g) >= n else '(cleared)' for g, n in zip(_graphs(self.eng), g0)]
-            if M['slow_steps'] <= 100 or new != [[], []]:  # (sustained slowness: the counter, not a line per step)
+            k, new = _since(self.eng, mk)
+            if M['slow_steps'] <= 100 or new != [[], []] or k:  # (sustained slowness: the counter, not a line per step)
                 print(f'slow decode step {dt:.2f} s, batch {len(dec)}; graphs captured: decoder {new[0]}, '
-                      f'drafter {new[1]}', flush=True)
+                      f'drafter {new[1]}; kernels compiled {k}', flush=True)
         for r in dec:  # a slow step = graph capture after a decoder re-alloc, a spill, ...
             tm = _tm(r)
             tm['step_max_s'] = max(tm.get('step_max_s', 0.0), dt)

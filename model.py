@@ -154,6 +154,13 @@ def op(fn):
     return fn
 
 
+JIT = []  # Triton kernels this process compiled or loaded from disk, in order (mid-serving: a stall, server.py)
+
+
+def _jit_hook(fn, **_):
+    JIT.append(f'{fn.module.rsplit(".", 1)[-1]}.{fn.name}')
+
+
 def use_kernels(dev):
     """The phase-2a kernels (kernels/, each module's docstring is its API) on CUDA, or on CPU under the Triton
     interpreter (TRITON_INTERPRET=1, tests); QW_KERNELS=0 keeps torch. Model then runs _k_core (the state layout
@@ -164,6 +171,9 @@ def use_kernels(dev):
         from kernels import common, deltanet, fp8, hc, moe, ple, qsa, sample
     except ImportError:
         return None
+    import triton
+    if triton.knobs.runtime.jit_post_compile_hook is None:
+        triton.knobs.runtime.jit_post_compile_hook = _jit_hook
     return SimpleNamespace(common=common, deltanet=deltanet, fp8=fp8, hc=hc, moe=moe, ple=ple, qsa=qsa, sample=sample)
 
 
@@ -792,6 +802,87 @@ class Model:
         if PROF:
             self.K.common.prof_mark('dense')
         return o
+
+    # Triton specializes each int argument as == 1, divisible by 16 or neither (and pointers on 16-byte alignment), so
+    # one representative per class reaches every variant: rows n (+ next_power_of_2(n) for the scan), indexer groups
+    # (<= 1024: one refine pass; >= 65536: wider scan programs; > 16384 with n > 16: sampled bound), dense tile
+    # counts, DeltaNet chunks of 64, layer 0 / 1 / other.
+    WARM_SHORT_N = (1, 2, 3, 5, 9, 16)
+    WARM_NG = (1000, 1024, 2048, 2049, 65536, 65537)
+    WARM_LONG = ((17, 1000), (32, 1000), (64, 1000), (100, 1000), (17, 16400))  # (prefill rows, groups)
+    WARM_DENSE_N = (1, 5, 16, 37, 48, 63, 121, 128)  # (63: the BQ = 4 class under QW_KV_K=fp8 / QW_KV_GS=8)
+    WARM_DN_T = (1, 5, 16, 80, 100, 1000, 1024)
+
+    @torch.no_grad()
+    def warm_kernels(self, V=None):
+        """Compile (or load from Triton's disk cache) the kernel variants prod reaches only past 2,048 tokens or with
+        rare sampler options, so no request pays a 1-2 s compile: indexer selection (decode, verify, prefill chunks of
+        any rows and group count), prefill selection's sampled bound, dense attention tiles, DeltaNet prefill chunks,
+        the sampler's bias / penalty / ban / mask mixes (+ the verify's accepted count, for a stand-in model). Runs the
+        real _k_qsa / _k_deltanet and kernel wrappers on throwaway inputs: a private one-page random pool (prefill
+        selection sees no ties, so no overflow retries) behind an all-zero page table of the real width, private slot
+        tensors, a host RNG. No serving state (pool, slots, sampler) is read or written. V: vocab (default lm_head's).
+        -> kernels compiled or loaded from disk."""
+        K, dev, bf, i32, n0 = self.K, self.dev, torch.bfloat16, torch.int32, len(JIT)
+        # random inputs made on the host (a device RNG / cast kernel's first use loads its module: ~100 MB of VRAM)
+        gen = torch.Generator().manual_seed(0)
+        z = lambda *s, dt=bf: torch.zeros(*s, dtype=dt, device=dev)  # noqa: E731
+        pool = {k: (torch.randint(0, 255, (1, r, *s), generator=gen, dtype=dt) if dt == torch.uint8 else
+                    torch.rand(1, r, *s, generator=gen).to(dt)).to(dev) for k, (r, s, dt) in PAGE_LAYOUT.items()}
+        S, f32 = 4, torch.float32  # (strides: the same specialization classes as the Decoder's / a Seq's state)
+        base = dict(tbl=z(S, self.pool.n, dt=torch.long), itail=z(S, QSA, GROUP - 1, 128), irope=z(S, 2, 64, dt=f32),
+                    irope_next=z(S, 2, 64, dt=f32), rec=SimpleNamespace(iqk=z(QSA, VMAX, 640)),
+                    dn=z(1, 1, 32, 128, 128, dt=f32), conv=z(1, 1, 3, 8192))
+
+        def st(n, P, B=1, ng=None, verify=False):
+            return SimpleNamespace(**base, slots=torch.arange(B, dtype=i32, device=dev),
+                                   P0=torch.full((B,), P, dtype=i32, device=dev), B=B, n=n, decode=ng is not None,
+                                   ng=ng, last=P + n - 1, verify=verify)
+
+        def x(rows):
+            return (torch.randn(rows, HID, generator=gen) * 0.5).to(bf).to(dev)
+
+        cap = self.pool.n * 64
+        qsa_layers = [i for i in range(len(self.L)) if not ref.is_linear(i)][:3]
+        live, self.pool = self.pool, SimpleNamespace(t=pool, n=self.pool.n)
+        try:
+            for L in qsa_layers:
+                def run(s):
+                    rows = s.B * s.n
+                    cs = torch.rand(rows, 64, generator=gen) * 2 - 1
+                    self._k_qsa(self.L[L], s, L, x(rows), cs.to(dev), cs.flip(1).to(dev))
+                for ng in self.WARM_NG:
+                    if ng > cap:
+                        continue
+                    for n in self.WARM_SHORT_N:
+                        run(st(n, 4 * ng - n))  # a short prefill chunk ending at group ng
+                        if ng % 16 == 0 and ng >= 1024:  # decode / verify at a scan bucket
+                            run(st(n, 4 * ng - n, ng=ng, verify=n > 1))
+                for n, ng in self.WARM_LONG:
+                    if ng <= cap:
+                        run(st(n, 4 * ng - n))
+                for n in self.WARM_DENSE_N:
+                    run(st(n, 0))
+            L = next(i for i in range(len(self.L)) if ref.is_linear(i))
+            for T in self.WARM_DN_T:
+                self._k_deltanet(self.L[L], st(T, 0), L, x(T))
+        finally:
+            self.pool = live
+        K.ple.accepted(z(16, dt=torch.long), z(16, dt=torch.long), 16, z(1, dt=i32))  # (one variant for every n)
+        V = V or len(self.lm_head)
+        lg, bits = z(1, V, dt=f32), z(1, -(-V // 32), dt=i32)
+        for pen in (False, True):  # Decoder._sample's calls
+            for ban in (False, True):
+                for mask in (False, True):
+                    pk = dict(ban=z(1, V, dt=torch.uint8), bsel=z(1, dt=torch.long)) if ban else {}
+                    if mask:
+                        pk['bits'] = bits
+                    if pen:
+                        K.sample.process(lg, z(1, V, dt=f32), z(1, V, dt=i32), z(1, V, dt=torch.uint8),
+                                         torch.ones(1, device=dev), z(1, dt=f32), z(1, dt=f32), **pk)
+                    elif pk:
+                        K.sample.process(lg, **pk)
+        return len(JIT) - n0
 
     def _k_moe(self, W, layer, x):
         """moe on the kernel path: router | shared expert gate in one GEMM, kernels/moe.py routed experts, the shared

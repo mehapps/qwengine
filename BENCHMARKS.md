@@ -155,7 +155,9 @@ can flip a greedy near-tie), so the check is on content, not exact text.
 
 Measured 2026-12-09 over HTTP on the production server (a canary of the release build, random-word prompts as in
 tests/gpu_decode_http.py, PLE table in the page cache; single runs, a few percent of noise, real traffic may share the
-GPU). The first prompt whose last chunk has a new size can include a one-time Triton compile after a code change.
+GPU). Since 2026-12-10 startup compiles every kernel variant long contexts and rare samplers reach (76 on this build;
+~40 s the first start after a kernel change, 0.6 s from the compile cache), so no request compiles mid-serving:
+an 8.2k-token chat with 43 tools that took 6.1 s on its first run (3 indexer-scan compiles) now takes 0.8-1.4 s cold.
 What changed (`QW_PROF_PREFILL=1` logs the GPU time of every prefill stage per chunk; the chunk at ~897k went from
 ~819 ms to ~314 ms, a short-context chunk from ~271 to ~250 ms):
 - The indexer's top-512 selection for prefill chunks no longer writes a [rows, groups] int64 sort key per pair and runs
