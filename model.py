@@ -21,6 +21,7 @@ so a prompt gives the same result however it is chunked.
 """
 import math
 import os
+from itertools import chain
 from types import SimpleNamespace
 
 import numpy as np
@@ -40,6 +41,9 @@ PROF = os.environ.get('QW_PROF_PREFILL') == '1'  # GPU time per prefill stage in
 TAPS = (20, 24, 28, 32, 36)  # DFlash2's taps: the attention input (after hc mix) of these layers (dflash2.TAP_LAYERS + 1)
 TAP_ROWS = 2048              # a prefill chunk hands the drafter only its last rows (dflash2.WIN)
 VMAX = 16                    # rows of one speculative verify: the anchor + up to 15 drafts (spec.COPY_K)
+# n per sequence of a batched verify (Decoder.verify_multi) of B = 2..4 sequences: B * n <= VMAX keeps every kernel in
+# its T <= 16 configuration (fp8.tiles, hc.cfg, the MoE per-pair GEMV), so each row is bit-identical to B = 1
+BSPEC_WIDTHS = {2: (4, 5, 6, 7, 8), 3: (3, 4, 5), 4: (2, 3, 4)}
 LPK = 20                     # top logprobs a decode row returns (OpenAI's max top_logprobs; server.py checks it)
 # K/V of the last QW_KV_BF16_WINDOW positions before each query read from a per-sequence bf16 ring instead of the 4-bit
 # pool (torch path only; 0 = off). The ring holds window + one prefill chunk (QW_CHUNK) positions: ~20 KB per position.
@@ -460,11 +464,32 @@ def ngram_rows(ids, prev, mult, sizes, offsets):
         p2.append(a)
         p1.append(b)
         a, b = (EOS, EOS) if t == EOS else (b, t)
-    m, z, o = mult.numpy(), sizes.numpy(), offsets.numpy()  # numpy: a decode step's row costs ~5 us, torch's ~35
-    h2 = np.array(ids, np.int64) * m[0] ^ np.array(p1, np.int64) * m[1]  # (int64 array products wrap, as torch's)
-    h3 = h2 ^ np.array(p2, np.int64) * m[2]
-    rows = np.concatenate([h2[:, None] % z[:8] + o[:8], h3[:, None] % z[8:] + o[8:]], 1)  # % == torch.remainder
-    return torch.from_numpy(rows), (a, b)
+    return torch.from_numpy(_ngram_hash(ids, p1, p2, mult, sizes, offsets)), (a, b)
+
+
+def ngram_rows_multi(seqs, prevs, mult, sizes, offsets):
+    """ngram_rows of several sequences (lists of ids), each continuing from its own prev, in one hash pass.
+    -> (rows np.int64 [sum of lengths, 16], sequence-major; after[b][i] = sequence b's prev after its row i)."""
+    p2, p1, after = [], [], []
+    for ids, (a, b) in zip(seqs, prevs):
+        af = []
+        for t in ids:
+            p2.append(a)
+            p1.append(b)
+            a, b = (EOS, EOS) if t == EOS else (b, t)
+            af.append((a, b))
+        after.append(af)
+    return _ngram_hash(list(chain.from_iterable(seqs)), p1, p2, mult, sizes, offsets), after
+
+
+def _ngram_hash(ids, p1, p2, mult, sizes, offsets):
+    # numpy: a decode step's row costs ~5 us, torch's ~35 (the Decoder passes the hash constants as numpy already)
+    m, z, o = (x if isinstance(x, np.ndarray) else x.numpy() for x in (mult, sizes, offsets))
+    e = np.array([ids, p1, p2], np.int64).reshape(3, -1)
+    h2 = e[0] * m[0] ^ e[1] * m[1]  # (int64 array products wrap, as torch's)
+    h = np.empty((e.shape[1], 16), np.int64)
+    h[:, :8], h[:, 8:] = h2[:, None], (h2 ^ e[2] * m[2])[:, None]
+    return h % z + o  # % == torch.remainder
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -771,7 +796,9 @@ class Model:
     def _k_moe(self, W, layer, x):
         """moe on the kernel path: router | shared expert gate in one GEMM, kernels/moe.py routed experts, the shared
         expert (fp8.gemm), then edits, weights, gate and sum in one launch (common.moe_out). Decode past layer 0
-        (whose output goes to ple.gate) without edits: unsummed (pairs, wts, sh, gate), combined by the next hc.mix."""
+        (whose output goes to ple.gate) without edits, T <= 4: unsummed (pairs, wts, sh, gate), combined by the next
+        hc.mix in moe_out's op order (same bits); more rows: moe_out (measured per layer, sm_120: fused 5.8 / 8.2 /
+        9.3 / 11.2 us vs moe_out + mix 7.6 / 8.2 / 8.5 / 8.9 at T = 1 / 4 / 6 / 8)."""
         K, g, s = self.K, self._g, 'mlp.shared_expert.'
         gu, dn, sh, hg = W['k/shared_gu'], W[s + 'down_proj.weight'], [], None
         if len(x) * 8 <= K.moe.DECODE:  # decode / verify: routing fused into the per-pair GEMVs, combined by moe_out
@@ -791,7 +818,7 @@ class Model:
         if PROF:
             K.common.prof_mark('dense')
         ed = [W.get('edit/' + n) for n in ('mlp.experts.down_proj', s + 'down_proj.weight')]
-        if layer > 0 and wts is not None and ed == [None, None]:
+        if layer > 0 and wts is not None and ed == [None, None] and len(x) <= 4:
             return y, wts, sh, lg[:, 256]
         out = K.common.moe_out(y, wts, sh, lg[:, 256], *(e and (e['B'], e['s']) for e in ed))
         if PROF:
@@ -939,7 +966,7 @@ class Decoder:
                   rep=((), torch.float32), freq=((), torch.float32), pres=((), torch.float32),
                   bsel=((), torch.int64))
 
-    SEQ_FIELDS = ('P0', 'slots', 'slots64')  # one per sequence; the rest one per row (a verify has n rows, B = 1)
+    SEQ_FIELDS = ('P0', 'slots', 'slots64')  # one per sequence; the rest one per row (B sequences x n rows)
 
     def __init__(self, m, S):
         self.m, self.S, dev = m, S, m.dev
@@ -967,7 +994,12 @@ class Decoder:
                                    pn=torch.zeros(VMAX, HC * HID, dtype=bf, device=dev),
                                    iqk=torch.zeros(QSA, VMAX, 640, dtype=bf, device=dev))
         self.has_bias = set()  # slots with a logit_bias
-        self.cnt = torch.zeros(1, dtype=torch.int32, device=dev)  # commit's accepted rows (a graph input)
+        self.cnt = torch.zeros(S, dtype=torch.int32, device=dev)  # commit's accepted rows per sequence (a graph input)
+        self.cnt_h = torch.zeros(S, dtype=torch.int32, pin_memory=cuda)  # (commit_multi's, uploaded)
+        self._vm = None  # verify_multi's (slots, n, PLE contexts after each row, toks) for commit_multi
+        self._va = None  # verify's (slot, toks, PLE context before / after each row) for commit
+        self._auto = None  # verify(commit=True)'s (slot, toks, count) for commit
+        self.ph = [t.numpy() for t in m.ple_hash]  # the n-gram hash constants (numpy: no conversion per call)
         off, spans = 0, {}
         for n, (sh, dt) in self.FIELDS.items():
             nb = R * math.prod(sh) * dt.itemsize
@@ -1021,10 +1053,11 @@ class Decoder:
         ints). Advances the slots' pos / rpos / ple. The host buffer is written through numpy views
         (a torch setitem costs ~1 us, numpy's ~0.1: this prep is on every step's critical path)."""
         m, N, B = self.m, self.hn, len(rows)
+        self._auto = None  # (a verify(commit=True) never committed: stale)
         need, sort, pen, minp, ban, lpf, r16 = 0, False, False, False, False, False, []
         for i, (k, t, sp) in enumerate(rows):
             s = self.seqs[k]
-            r, s.ple = ngram_rows([t], s.ple, *m.ple_hash)
+            r, s.ple = ngram_rows([t], s.ple, *self.ph)
             r16.append(r.numpy())
             N['emb'][i] = self.emb_np[t]
             temp, top_p, top_k, min_p, rep, freq, pres, seed, mt, lp = self._sp(sp)
@@ -1054,76 +1087,183 @@ class Decoder:
         """cos, sin [64] (numpy) of the text position p: ref.mrope_cos_sin's, computed a block of CS positions at a
         time (the same bits as one row: tests/test_model_ops.py); a few blocks kept (rows decode near each other)."""
         b, o = divmod(p, self.CS)
+        c = self._cs_block(b)
+        return c[0][o], c[1][o]
+
+    def _cos_sin_rows(self, i, p, n):
+        """Host rows i .. i + n - 1 of cos / sin = positions p .. p + n - 1: one slice of a cached block (else row
+        by row)."""
+        blk, o = divmod(p, self.CS)
+        if o + n <= self.CS:
+            c = self._cs_block(blk)
+            self.hn['cos'][i:i + n], self.hn['sin'][i:i + n] = c[0][o:o + n], c[1][o:o + n]
+        else:
+            for j in range(n):
+                self.hn['cos'][i + j], self.hn['sin'][i + j] = self._cos_sin(p + j)
+
+    def _cs_block(self, b):
         c = self.cs.get(b)
         if c is None:
             if len(self.cs) >= 64:
                 self.cs.clear()
             c = self.cs[b] = [x.numpy() for x in ref.mrope_cos_sin(torch.arange(b * self.CS, (b + 1) * self.CS)
                                                                    .expand(3, self.CS))]
-        return c[0][o], c[1][o]
+        return c
 
-    def verify(self, k, toks, sp, bits=None):
+    def verify(self, k, toks, sp, bits=None, commit=False):
         """Speculative verify (ARCHITECTURE §5) of toks = [anchor] + drafts in slot k: every row's logits and the
         device sampler's token for it (row i drawn as plain decoding would at position pos + i, same seed and step), and
         the rows' drafter taps. K/V rows are written (by position: rejected ones are overwritten later); the recurrent
         state, histories and positions are untouched until commit(). sp: step()'s sampler tuple; with penalties row i
         counts the slot's tokens + toks[:i + 1] (what step() would have counted there; the slot's counts are untouched
         until commit(count=True)); row i bans the slot's ban ids while i < mt (sp's min_tokens count); bits: per row its
-        grammar bitmask or None; logprobs (sp's lp) as step(). -> (logits [n, V], n host ints, taps [n, 5, 2048])."""
-        m, H, s, n = self.m, self.h, self.seqs[k], len(toks)
+        grammar bitmask or None; logprobs (sp's lp) as step(). -> (logits [n, V], n host ints, taps [n, 5, 2048]).
+        The host buffer is written through numpy views, as step(). commit=True: the commit of spec.settle's count is
+        queued behind the verify before its host sync (the count from the device's own samples: kernels/ple.accepted),
+        so it runs while the host reads the tokens; the caller's commit() then only does the host bookkeeping and must
+        pass that count (asserted)."""
+        m, N, s, n = self.m, self.hn, self.seqs[k], len(toks)
         assert 1 < n <= VMAX
-        r16, _ = ngram_rows(toks, s.ple, *m.ple_hash)
-        H['pe'][:n] = torch.from_numpy(m.ple_table.gather(r16.flatten().numpy())).view(n, -1)
-        H['emb'][:n] = m.embed_w[torch.tensor(toks)]
+        self._auto = None  # (a verify(commit=True) never committed: stale)
+        r16, after = ngram_rows_multi([toks], [s.ple], *self.ph)
+        self._va = (k, list(toks), s.ple, after[0])
+        N['pe'][:n] = m.ple_table.gather(r16.reshape(-1)).reshape(n, -1)
+        N['emb'][:n] = self.emb_np[toks]
         temp, top_p, top_k, min_p, rep, freq, pres, seed, mt, lp = self._sp(sp)
-        H['P0'][0], H['slots'][0], H['slots64'][0] = s.pos, k, k
-        H['bsel'][:n] = torch.tensor([k if i < mt else -1 for i in range(n)])
+        N['P0'][0], N['slots'][0], N['slots64'][0] = s.pos, k, k
+        N['bsel'][:n] = [k if i < mt else -1 for i in range(n)]
         for name, v in (('temp', temp), ('top_p', top_p), ('top_k', top_k), ('min_p', min_p), ('rep', rep),
-                        ('freq', freq), ('pres', pres), ('seed', seed & 0x7FFFFFFFFFFFFFFF)):
-            H[name][:n] = v
-        H['tok'][:n] = torch.tensor(toks)
-        H['step'][:n] = torch.arange(s.pos + 1, s.pos + n + 1)
-        for i in range(n):
-            self.hn['cos'][i], self.hn['sin'][i] = self._cos_sin(s.rpos + i)
+                        ('freq', freq), ('pres', pres), ('seed', seed & 0x7FFFFFFFFFFFFFFF), ('tok', toks)):
+            N[name][:n] = v
+        N['step'][:n] = np.arange(s.pos + 1, s.pos + n + 1)
+        self._cos_sin_rows(0, s.rpos, n)
         sort = temp > 0 and (0 < top_k < self.V or top_p < 1)
         pen = rep != 1 or freq != 0 or pres != 0 or k in self.has_bias
         mask = self._put_bits(bits)
         self._launch(('v', n, self._ng(s.pos + n), sort, pen, temp > 0 and min_p > 0, mt > 0, mask, lp is not None), n,
-                     mask, lp is not None)
-        return self.lg[:n], self.tok_h[:n].tolist(), self.taps[:n]
+                     mask, lp is not None, then=(lambda: self._commit_run(n, True)) if commit else None)
+        out = self.tok_h[:n].tolist()
+        if commit:  # (the device's count, by spec.settle's rule)
+            a = 1
+            while a < n and toks[a] == out[a - 1]:
+                a += 1
+            self._auto = (k, list(toks), a)
+        return self.lg[:n], out, self.taps[:n]
+
+    def verify_multi(self, items, n):
+        """verify() of B = 2..4 sequences in one launch, n rows each (n in BSPEC_WIDTHS[B]). items: B tuples
+        (slot k (distinct), toks (n ids: anchor + drafts + pads), sampler sp (as step()), bits (None or n entries: None
+        or a grammar bitmask)). Row b * n + i (sequence-major) is bit for bit what sequence b's own verify() gives for
+        its row i: positions pos_b + i, its own penalties (slot counts + its toks[:i + 1]), bias, ban (i < mt_b), seed
+        and step, mask, logprobs (self.lps rows). Slot state is untouched until commit_multi(). -> (logits [B * n, V],
+        B * n host ints, taps [B * n, 5, 2048]), static views as verify()'s. Host prep: per-row arrays in one numpy
+        op each, one PLE gather (4 x 4, 1 CPU thread: 224 us vs 316 for a loop of verify()'s prep, 84 vs 163 without
+        the gather)."""
+        m, N, B, R = self.m, self.hn, len(items), len(items) * n
+        self._auto = None  # (a verify(commit=True) never committed: stale)
+        ks, toks = [it[0] for it in items], [it[1] for it in items]
+        assert 2 <= B <= 4 and n in BSPEC_WIDTHS[B] and len(set(ks)) == B, (B, n, ks)
+        assert all(len(it[1]) == n and (it[3] is None or len(it[3]) == n) for it in items)
+        seqs = [self.seqs[k] for k in ks]
+        temp, top_p, top_k, min_p, rep, freq, pres, seed, mt, lp = zip(*(self._sp(it[2]) for it in items))
+        pos = np.array([s.pos for s in seqs], np.int64)
+        ar = np.tile(np.arange(n), B)
+        T = np.fromiter(chain.from_iterable(toks), np.int64, R)
+        r16, after = ngram_rows_multi(toks, [s.ple for s in seqs], *self.ph)
+        N['pe'][:R] = m.ple_table.gather(r16.reshape(-1)).reshape(R, -1)
+        N['emb'][:R] = self.emb_np[T]
+        N['tok'][:R] = T
+        N['P0'][:B], N['slots'][:B], N['slots64'][:B] = pos, ks, ks
+        # one value per sequence -> per row: one repeat for the float fields, one for the int ones
+        (N['temp'][:R], N['top_p'][:R], N['min_p'][:R], N['rep'][:R], N['freq'][:R],
+         N['pres'][:R]) = np.repeat(np.array([temp, top_p, min_p, rep, freq, pres], np.float64), n, 1)
+        tk, sd, st, mt_, k_ = np.repeat(np.array([top_k, [x & 0x7FFFFFFFFFFFFFFF for x in seed], pos + 1, mt, ks],
+                                                 np.int64), n, 1)
+        N['top_k'][:R], N['seed'][:R], N['step'][:R], N['bsel'][:R] = tk, sd, st + ar, np.where(ar < mt_, k_, -1)
+        for b, s in enumerate(seqs):
+            self._cos_sin_rows(b * n, s.rpos, n)
+        sort = any(t > 0 and (0 < k < self.V or p < 1) for t, k, p in zip(temp, top_k, top_p))
+        pen = any(a != 1 or b != 0 or c != 0 or k in self.has_bias for a, b, c, k in zip(rep, freq, pres, ks))
+        minp = any(t > 0 and p > 0 for t, p in zip(temp, min_p))
+        lpf = any(x is not None for x in lp)
+        mask = self._put_bits([b for it in items for b in (it[3] or [None] * n)])
+        self._launch(('V', B, n, self._ng(int(pos.max()) + n), sort, pen, minp, max(mt) > 0, mask, lpf), R, mask, lpf)
+        self._vm = (ks, n, after, toks)
+        return self.lg[:R], self.tok_h[:R].tolist(), self.taps[:R]
+
+    def commit_multi(self, a, count):
+        """Right after verify_multi (nothing launched in between: its graph reads verify_multi's uploaded slots / P0 /
+        cos / sin and recorded rows): advance sequence b's slot by its first a[b] rows (1..n), as commit() does for
+        one; count[b]: those rows join its penalty counts. The per-sequence counts go up through a pinned buffer."""
+        ks, n, after, toks = self._vm
+        B = len(ks)
+        assert len(a) == len(count) == B and all(1 <= x <= n for x in a), (a, count, n)
+        self.cnt_h.numpy()[:B] = a  # (the previous upload is done: every verify_multi's launch syncs)
+        self.cnt[:B].copy_(self.cnt_h[:B], non_blocking=True)
+        key = ('C', B, n)
+        if self.graph and key not in self.graphs:
+            self.graphs[key] = self._capture(key)
+        g = self.graphs.get(key) if self.graph else None
+        g.replay() if g is not None else self._commit_body(n, B)
+        idx = []
+        for k, x, c, t, af in zip(ks, a, count, toks, after):
+            s = self.seqs[k]
+            s.pos, s.rpos, s.ple = s.pos + x, s.rpos + x, af[x - 1]
+            if c:
+                idx += [k * self.V + y for y in t[:x]]
+        if idx:
+            t = torch.tensor(idx, device=self.counts.device)
+            self.counts.view(-1).index_add_(0, t, torch.ones_like(t, dtype=self.counts.dtype))
+        self._vm = None
 
     def commit(self, k, toks, a, count=False):
         """After verify(k, toks): advance slot k by its first a rows (anchor + accepted drafts) from verify's recorded
         inputs: DeltaNet states replayed (deltanet.step counts=a: bit-identical to plain decode), conv / PLE /
         indexer-tail histories, positions and the PLE n-gram context. One CUDA graph per n (~100 small launches):
         a only reaches the kernels through the device count buffer. count: the a rows join the slot's penalty counts."""
-        M, s, n = self.m, self.seqs[k], len(toks)
-        self.cnt.fill_(a)
+        s, n = self.seqs[k], len(toks)
+        assert 1 <= a <= n, (a, n)  # (the PLE context below is verify's after row a - 1)
+        auto, self._auto = self._auto, None
+        if auto is not None and auto[:2] == (k, list(toks)):  # verify(commit=True) already ran it
+            assert a == auto[2], (a, auto[2])
+        else:
+            self.cnt.fill_(a)
+            self._commit_run(n)
+        s.pos, s.rpos = s.pos + a, s.rpos + a
+        va = self._va  # (verify's contexts, unless that wasn't this slot, toks and context)
+        s.ple = va[3][a - 1] if va is not None and va[:3] == (k, toks, s.ple) else ngram_rows(toks[:a], s.ple,
+                                                                                                *self.ph)[1]
+        self._va = None
+        if count:
+            t = torch.tensor(toks[:a], device=self.counts.device)
+            self.counts[k].index_add_(0, t, torch.ones_like(t, dtype=self.counts.dtype))
+
+    def _commit_run(self, n, auto=False):
+        """commit()'s device part for one sequence of n verify rows (cnt[0] rows; auto: count them on the device
+        first, from verify's fed and sampled tokens)."""
+        if auto:
+            from kernels import ple
+            ple.accepted(self.d['tok'], self.tok, n, self.cnt)
         key = ('c', n)
         if self.graph and key not in self.graphs:
             self.graphs[key] = self._capture(key)
         g = self.graphs.get(key) if self.graph else None
         g.replay() if g is not None else self._commit_body(n)
-        s.pos, s.rpos = s.pos + a, s.rpos + a
-        s.ple = ngram_rows(toks[:a], s.ple, *M.ple_hash)[1]
-        if count:
-            t = torch.tensor(toks[:a], device=self.counts.device)
-            self.counts[k].index_add_(0, t, torch.ones_like(t, dtype=self.counts.dtype))
 
-    def _commit_body(self, n):
+    def _commit_body(self, n, B=1):
         M, K, st, d = self.m, self.m.K, self.state, self.d
-        sl, cnt = d['slots'][:1], self.cnt  # verify() left slot k in slots[0]
-        r = lambda t: t[:n].view(1, n, -1)  # noqa: E731
+        sl, cnt, R = d['slots'][:B], self.cnt[:B], B * n  # verify() / verify_multi() left the slots in slots[:B]
+        r = lambda t: t[:R].view(B, n, -1)  # noqa: E731
         for i, W in enumerate(M.L):
             if ref.is_linear(i):
-                p = self.rec.p[dn_index(i), :n]  # (z: the replay's outputs are discarded)
-                qkv, z, ga, gb = (p[:, a:b].view(1, n, -1) for a, b in ((0, 8192), (8192, 12288), (12288, 12320),
+                p = self.rec.p[dn_index(i), :R]
+                qkv, z, ga, gb = (p[:, a:b].view(B, n, -1) for a, b in ((0, 8192), (8192, 12288), (12288, 12320),
                                                                         (12320, 12352)))
                 K.deltanet.step(qkv, ga, gb, z, W['k/dn'], st.dn[:, dn_index(i)], st.conv[:, dn_index(i)], sl, cnt,
-                                hist=True)
+                                hist=True, out=False)  # (the replay's outputs are discarded)
             else:
-                K.qsa.commit_tail(st.itail[:, i // 4], st.irope, sl, self.rec.iqk[i // 4, :n, 512:].view(1, n, -1),
-                                  r(d['cos']), r(d['sin']), d['P0'][:1], cnt)
+                K.qsa.commit_tail(st.itail[:, i // 4], st.irope, sl, self.rec.iqk[i // 4, :R, 512:].view(B, n, -1),
+                                  r(d['cos']), r(d['sin']), d['P0'][:B], cnt)
         if len(M.L) > 1:
             K.ple.commit_hist(st.pconv, sl, r(self.rec.pn), cnt)
 
@@ -1132,9 +1272,10 @@ class Decoder:
         top, need = self.m.K.qsa.TOPK, end // GROUP
         return top if need <= top else min(1 << (need - 1).bit_length(), self.tbl.shape[1] * (PAGE // GROUP))
 
-    def _launch(self, key, rows, mask=False, lp=False):
+    def _launch(self, key, rows, mask=False, lp=False, then=None):
         """The host buffer (+ the grammar bitmasks) to the device, the key's graph (captured on first use) or eager
-        body, then the one host sync: the rows' sampled tokens (+ logprobs)."""
+        body, then the one host sync: the rows' sampled tokens (+ logprobs). then(): more work queued after the reads,
+        before the sync (it runs on while the host goes on)."""
         self.db.copy_(self.hb, non_blocking=True)
         if mask:
             self.bits_d[:rows].copy_(self.bits_h[:rows], non_blocking=True)
@@ -1152,14 +1293,21 @@ class Decoder:
             self.lp_h[:rows].copy_(self.lpo[:rows], non_blocking=True)
         if self.ev is not None:
             self.ev.record()
+        if then is not None:
+            then()
+        if self.ev is not None:
             self.ev.synchronize()
         self.lps = self.lp_h[:rows].tolist() if lp else None
 
     def _run(self, key):
         if key[0] == 'c':
             self._commit_body(key[1])
+        elif key[0] == 'C':
+            self._commit_body(key[2], key[1])
         elif key[0] == 'v':
             self._body(1, *key[2:], n=key[1], verify=True)
+        elif key[0] == 'V':
+            self._body(key[1], *key[3:], n=key[2], verify=True)
         else:
             self._body(*key)
 
@@ -1181,11 +1329,13 @@ class Decoder:
         pk = dict(ban=self.ban, bsel=d['bsel']) if ban else {}
         if mask:
             pk['bits'] = self.bits_d[:rows]
-        if pen and verify:  # row i counts the slot's tokens + the fed toks[:i + 1]; the slot's counts wait for commit
+        if pen and verify:  # row i counts its slot's tokens + its sequence's fed toks[:i + 1]; counts wait for commit
+            n = rows // B
             cnt = torch.zeros(rows, self.V, dtype=torch.int32, device=lg.device)
             cnt.scatter_(1, d['tok'][:, None], 1)
-            cnt = cnt.cumsum(0, dtype=torch.int32) + self.counts.index_select(0, sl)
-            K.sample.process(lg, self.bias.index_select(0, sl).expand(rows, -1).contiguous(), cnt, self.seen[:rows],
+            cnt = cnt.view(B, n, -1).cumsum(1, dtype=torch.int32) + self.counts.index_select(0, sl)[:, None]
+            cnt = cnt.view(rows, -1)
+            K.sample.process(lg, self.bias.index_select(0, sl[:, None].expand(B, n).reshape(-1)), cnt, self.seen[:rows],
                              d['rep'], d['freq'], d['pres'], **pk)
         elif pen:
             self.counts.view(-1).scatter_add_(0, sl * self.V + d['tok'], self.one[:B])  # the fed token is an output
@@ -1200,8 +1350,12 @@ class Decoder:
 
     def _capture(self, key):
         """CUDA graph of the key's body, or None (that key runs eager). The step's inputs are already on the device."""
-        st, sl = self.state, self.d['slots64'][:1 if key[0] in ('v', 'c') else key[0]]
-        keep = [(t, t[sl].clone()) for t in (st.dn, st.conv, st.pconv, st.itail, st.irope, self.counts)]
+        B = key[1] if key[0] in ('V', 'C') else 1 if key[0] in ('v', 'c') else key[0]
+        st, sl = self.state, self.d['slots64'][:B]
+        # (a verify writes no slot state, only K/V rows by position: nothing to save; at B = 4 the DeltaNet states
+        # alone are 250 MB of VRAM, a lazy capture's spike)
+        keep = [] if key[0] in ('v', 'V') else \
+            [(t, t.index_select(0, sl)) for t in (st.dn, st.conv, st.pconv, st.itail, st.irope, self.counts)]
         cur = torch.cuda.current_stream()
         try:
             side = torch.cuda.Stream()

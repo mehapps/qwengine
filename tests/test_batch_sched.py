@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 import server
@@ -282,4 +283,23 @@ if __name__ == '__main__':
     assert {e[2] for e in eng.log if e[:2] == ('chunk', 'long')} == {2048}
     print('10 short-first: warm turn preempted a long cold prefill (which resumed and finished), >= 1 chunk between '
           'preemptions, not across priorities / over SHORT_MAX / with the flag off; small suffix gets full chunks')
+
+    # 11. a slow decode step (a graph captured mid-serving) is counted and logged with the keys it captured
+    import contextlib, io
+    eng = FakeEngine(slots=4, step_s=0.01)
+    eng.dec, eng.spec = SimpleNamespace(graphs={(1, 512): 0}), SimpleNamespace(df=SimpleNamespace(graphs={}))
+    step, n0, server.SLOW_S = eng.decode_step, server.M['slow_steps'], 0.1
+
+    def slow(reqs):
+        if len(eng.steps) == 2:
+            time.sleep(0.15)
+            eng.spec.df.graphs[('b', 2, False, False)] = 0
+        step(reqs)
+    eng.decode_step, buf = slow, io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        run(eng, [(0, 'p:1:6', 0), (0, 'q:1:6', 0)])
+    server.SLOW_S = 0.25
+    assert server.M['slow_steps'] == n0 + 1 and "drafter [('b', 2, False, False)]" in buf.getvalue() \
+        and 'decoder []' in buf.getvalue(), buf.getvalue()
+    print('11 slow decode step logged with the graphs it captured')
     print('ALL OK')

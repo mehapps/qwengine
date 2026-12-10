@@ -202,8 +202,9 @@ Q8_0 RMSE 0.005 vs BF16 [v: GGUF engram README]). It is optional and only worth 
 
 Pick DFlash2. It accepts more tokens per step, its memory is bounded, and it reuses tested code. The weakness is that
 it was only evaluated at 40k context. So, as in inkgine: keep the copy-draft (prompt-lookup) hybrid for long-context
-edits and tool calls, turn speculation off at ≥ 3 concurrent decodes (inkgine measured break-even there), and honor the
-`spec: false` per request. A verify step reads the union of experts for 8 tokens per layer. Expect ~2.5–3× the bytes of
+edits and tool calls, speculate for up to 4 concurrent decodes in one batched round (2026-12-10: one drafter round and one verify of B x n
+<= 16 rows; inkgine had measured break-even at 3 without batching), and honor `spec: false` per request (that request
+rides along with no drafts). A verify step reads the union of experts for 8 tokens per layer. Expect ~2.5–3× the bytes of
 a plain step [e], hence a ~1.5–2× net gain on code, less on prose. MTP stays a possible experiment later.
 Unverified: exactly which hidden state DFlash2 taps (one 2048-wide stream vs the mixed residual). Phase 4 resolves it
 from SGLang's `qwen4_exp.py` capture code.

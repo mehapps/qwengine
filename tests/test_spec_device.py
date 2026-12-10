@@ -93,7 +93,9 @@ def commit(k, toks, a, count=False):
 
 dec.commit = commit
 run = object.__new__(spec.Runner)
-run.df, run.t_plain, run.sync, run.host = None, None, lambda: None, {}
+# a drafter without rounds (copies only), but with launch(): Runner._early's prep() before accept() is exercised
+run.df = SimpleNamespace(state=lambda *a: None, launch=lambda *a, **k: None, graphs={})
+run.t_plain, run.sync, run.host = None, lambda: None, {}
 run.n = dict(rounds=0, drafted=0, kept=0, plain=0, tokens=0)
 run._caps = lambda eng: 0
 run._fit = run._hfit = lambda *a, **k: None  # (interpreter wall times would turn speculation off: keep the priors)
@@ -194,6 +196,146 @@ for c, s in cases:
         c.mask(row, st)
     assert torch.equal(ok, row.isfinite()), (type(c).__name__, st)
 print('row_bits == mask() in every constraint state')
+
+
+def host_bytes():
+    """Decoder host prep, launches stubbed: verify_multi's rows b*n..b*n+n-1 (and P0 / slots at b) == the bytes that
+    sequence's own verify() writes at rows 0..n-1 (and 0), its key == the OR / max of theirs; commit_multi == commit()
+    per sequence (positions, PLE context, counts); B = 1 verify() / step() write the same host buffer as HEAD's
+    model.py (skipped outside a git checkout)."""
+    import subprocess
+    import types
+    Vs, rng = 4000, np.random.default_rng(3)
+    g = torch.Generator().manual_seed(3)
+    mini = SimpleNamespace(dev=torch.device('cpu'), pool=SimpleNamespace(n=4), lm_head=range(Vs),
+                           embed_w=torch.randn(Vs, model.HID, generator=g).bfloat16(),
+                           ple_hash=[torch.tensor([3, 5, 7]), torch.arange(1000, 1016), torch.arange(16) * 2000],
+                           ple_table=SimpleNamespace(gather=lambda ids: ((ids[:, None] * 31 + np.arange(128)) % 251)
+                                                     .astype(np.uint8)),
+                           K=SimpleNamespace(qsa=SimpleNamespace(TOPK=512)))
+
+    class TinyState:  # (the slot state is the kernels' business: 4 real slots would be 250 MB)
+        def __init__(self, dev, S, kern=False):
+            self.S = S
+
+        def __getattr__(self, name):
+            return torch.zeros(self.S, 1)
+
+    def decoder(mod):
+        st, mod.State = mod.State, TinyState
+        try:
+            dec_ = mod.Decoder(mini, 4)
+        finally:
+            mod.State = st
+        dec_.keys = []
+        dec_._launch = lambda key, *a, **k: dec_.keys.append(key)
+        dec_._commit_body = lambda *a, **k: None
+        dec_.tbl = torch.zeros(4, 64, dtype=torch.long)  # (_ng's cap)
+        return dec_
+
+    def rand_sp():
+        t = float(rng.choice([0.0, 0.7, 1.3]))
+        return (t, float(rng.choice([1.0, 0.9])), int(rng.choice([0, 20])), float(rng.choice([0.0, 0.05])),
+                float(rng.choice([1.0, 1.1])), float(rng.choice([0.0, 0.3])), 0.0,
+                int(rng.integers(0, 2 ** 62)) * 4 + 3,  # (> 2 ** 63: the mask)
+                int(rng.choice([0, 0, 1, 3, 9])), rng.choice([None, 2]))
+
+    def rand_bits(n):
+        if rng.random() < .6:
+            return None
+        return [None if rng.random() < .4 else torch.from_numpy(rng.integers(-2 ** 31, 2 ** 31, -(-Vs // 32),
+                                                                               dtype=np.int32)) for _ in range(n)]
+
+    def place(dec_, ks):
+        for k in ks:
+            s = dec_.seqs[k]
+            s.pos = int(rng.integers(0, 3000))
+            s.rpos = s.pos + int(rng.integers(0, 300))  # (images: rpos ahead of pos; spans cos / sin blocks)
+            s.ple = (int(rng.integers(0, Vs)), int(rng.choice([model.EOS, 7, 11])))
+
+    for _ in range(200):  # ngram_rows_multi == ngram_rows per sequence (EOS resets the context)
+        seqs = [[int(x) for x in rng.choice([model.EOS, 5, 6, 70000], int(rng.integers(1, 9)))] for _ in range(3)]
+        prevs = [(int(rng.choice([model.EOS, 3])), int(rng.choice([model.EOS, 4]))) for _ in seqs]
+        rows, after = model.ngram_rows_multi(seqs, prevs, *mini.ple_hash)
+        want = [model.ngram_rows(s[:i + 1], p, *mini.ple_hash) for s, p in zip(seqs, prevs) for i in range(len(s))]
+        assert np.array_equal(rows, np.concatenate([w[0].numpy()[-1:] for w in want]))
+        assert [x for a in after for x in a] == [w[1] for w in want]
+    dec_ = decoder(model)
+    rowf = [f for f in model.Decoder.FIELDS if f not in model.Decoder.SEQ_FIELDS]
+    for it in range(300):
+        B = int(rng.integers(2, 5))
+        n = int(rng.choice(model.BSPEC_WIDTHS[B]))
+        ks = [int(x) for x in rng.permutation(4)[:B]]
+        place(dec_, ks)
+        dec_.has_bias = {k for k in ks if rng.random() < .3}
+        items = [(k, [int(x) for x in rng.choice([5, 17, 900], n)] if rng.random() < .3 else
+                  [int(x) for x in rng.integers(0, Vs, n)], rand_sp(), rand_bits(n)) for k in ks]
+        dec_.keys.clear()
+        dec_.verify_multi(items, n)
+        H = {f: v.clone() for f, v in dec_.h.items()}
+        bits, mkey = dec_.bits_h.clone(), dec_.keys[-1]
+        keys = []
+        for b, (k, toks, sp, bt) in enumerate(items):
+            dec_.verify(k, toks, sp, bt)
+            keys.append(dec_.keys[-1])
+            for f in rowf:
+                assert torch.equal(dec_.h[f][:n].view(torch.uint8), H[f][b * n:(b + 1) * n].view(torch.uint8)), (it, f)
+            for f in model.Decoder.SEQ_FIELDS:
+                assert dec_.h[f][0] == H[f][b], (it, f)
+            if bt is not None and any(x is not None for x in bt):
+                assert torch.equal(dec_.bits_h[:n], bits[b * n:(b + 1) * n]), (it, 'bits')
+            elif mkey[8]:
+                assert (bits[b * n:(b + 1) * n] == -1).all(), (it, 'bits unmasked')
+        want = ('V', B, n, max(x[2] for x in keys), *(any(x[i] for x in keys) for i in range(3, 9)))
+        assert mkey == want, (it, mkey, want)
+        # commit_multi == commit() per sequence
+        a = [int(rng.integers(1, n + 1)) for _ in ks]
+        cnt = [bool(rng.random() < .5) for _ in ks]
+        st0 = [(dec_.seqs[k].pos, dec_.seqs[k].rpos, dec_.seqs[k].ple) for k in ks]
+        dec_.counts.zero_()
+        dec_.verify_multi(items, n)
+        dec_.commit_multi(a, cnt)
+        got, c_got = [(dec_.seqs[k].pos, dec_.seqs[k].rpos, dec_.seqs[k].ple) for k in ks], dec_.counts.clone()
+        dec_.counts.zero_()
+        for k, s0, (_, toks, _, _), x, c in zip(ks, st0, items, a, cnt):
+            dec_.seqs[k].pos, dec_.seqs[k].rpos, dec_.seqs[k].ple = s0
+            dec_.commit(k, toks, x, c)
+        assert got == [(dec_.seqs[k].pos, dec_.seqs[k].rpos, dec_.seqs[k].ple) for k in ks], it
+        assert torch.equal(c_got, dec_.counts), it
+    print('verify_multi host prep == verify() per sequence (300 random batches); commit_multi == commit()')
+
+    try:
+        src = subprocess.run(['git', 'show', 'HEAD:model.py'], capture_output=True, text=True, check=True,
+                             cwd=os.path.dirname(os.path.abspath(__file__))).stdout
+    except Exception as e:
+        print(f'B = 1 host bytes vs HEAD: skipped ({type(e).__name__})')
+        return
+    head = types.ModuleType('model_head')
+    exec(compile(src, 'HEAD:model.py', 'exec'), head.__dict__)
+    d1, d0 = dec_, decoder(head)
+    d1.hb.zero_(), d1.bits_h.zero_(), d1.keys.clear(), d1.has_bias.clear()
+    for it in range(200):
+        ks = [int(x) for x in rng.permutation(4)[:int(rng.integers(1, 5))]]
+        place(d1, ks)
+        for k in ks:
+            s1, s0 = d1.seqs[k], d0.seqs[k]
+            s0.pos, s0.rpos, s0.ple = s1.pos, s1.rpos, s1.ple
+        if it % 2:
+            n = int(rng.integers(2, 17))
+            args = (ks[0], [int(x) for x in rng.integers(0, Vs, n)], rand_sp(), rand_bits(n))
+            d1.verify(*args)
+            d0.verify(*args)
+        else:
+            rows = [(k, int(rng.integers(0, Vs)), rand_sp()) for k in ks]
+            bt = rand_bits(len(rows))
+            d1.step(rows, bt)
+            d0.step(rows, bt)
+        assert torch.equal(d1.bits_h, d0.bits_h) and d1.keys == d0.keys, (it, d1.keys[-1], d0.keys[-1])
+        assert torch.equal(d1.hb, d0.hb), (it, [f for f in d1.h if not torch.equal(d1.h[f], d0.h[f])])
+    print('B = 1 verify() / step() host bytes and keys == HEAD (200 random calls)')
+
+
+host_bytes()
 
 GREEDY, SEEDED = dict(temperature=0), dict(temperature=0.8, top_p=0.95, seed=11)
 ONLY = os.environ.get('QW_ONLY', 'greedy seeded')  # (QW_ONLY=greedy: one half)

@@ -36,6 +36,7 @@ def chunks(T):
 
 
 def test_qsa_selection_chunked_and_decode():
+    torch.manual_seed(0)  # (own data: some seeds, e.g. 12 and 22, give near-tie top-k picks that differ chunked vs ref)
     T, budget = 80, 16
     W, R = {}, {}
     for n, shape in (('q_proj', (8192, 2048)), ('k_proj', (512, 2048)), ('v_proj', (512, 2048)),

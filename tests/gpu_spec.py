@@ -4,8 +4,10 @@ request at a time except step 3). Stops at the first failure (exit 1).
    (content, reasoning, tool calls, completion tokens); decode tok/s of both and the acceptance from `timings`.
 2. Seeded sampling (T 0.8): spec off == on.
    Prose (mostly plain steps once the gate turns the drafter off) must stay within 3% of spec off.
-3. Two requests at once: both complete, and both show plain steps (speculation only runs for a request decoding
-   alone); with QW_MAX_BATCH=1 they run one after the other, which is reported as such.
+3. 2, 3 and 4 requests at once (batched speculation, partners rotating over a mix: code, a `spec: false` request
+   riding along, json_schema, seeded + presence + logprobs, min_tokens): each output == the same group run at once
+   with `spec: false` (plain batched steps), and batched verify rounds ran at every B (/metrics brounds). A difference
+   from the request run alone is reported, not failed (concurrent vs alone wording is not speculation's).
 4. Requests sampled on the host or with sampler state (speculating since the per-row state work): json_schema greedy +
    seeded T 0.8, a forced tool call, presence_penalty 1.5 + seeded sampling, logprobs (top 3): spec off == on
    (logprob entries included), with tok/s and acceptance; none more than 3% slower than spec off, and at least one of
@@ -91,6 +93,48 @@ def metrics():
                 if ln and not ln.startswith('#')}
 
 
+MIX = [('code', dict(PROMPTS['code'], temperature=0, max_tokens=256)),
+       ('nospec', dict(PROMPTS['prose'], temperature=0, spec=False)),  # rides along (m = 0) beside speculating ones
+       ('json', dict(JSON, temperature=0)),
+       ('seeded+pen+lp', dict(PROMPTS['tool'], temperature=0.7, top_p=0.95, seed=11, presence_penalty=1.0,
+                              logprobs=True, top_logprobs=3, reasoning_effort='none', max_tokens=256)),
+       ('min_tokens', dict(PROMPTS['code'], temperature=0, max_tokens=200, min_tokens=150,
+                           messages=[{'role': 'user', 'content': 'Write a Python function that reverses a linked list.'}]))]
+
+
+def together(bodies):
+    res = [None] * len(bodies)
+    th = [threading.Thread(target=lambda i=i, b=b: res.__setitem__(i, post(b))) for i, b in enumerate(bodies)]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join()
+    return res
+
+
+def step3():
+    alone = {name: view(post(dict(body, spec=False))) for name, body in MIX}  # (also parks every prompt)
+    for B in (2, 3, 4):
+        b0 = metrics().get('qwengine_spec_brounds_total', 0)
+        for off in range(len(MIX)):  # rotate partners so every request meets several
+            grp = [MIX[(off + i) % len(MIX)] for i in range(B)]
+            ref = together([dict(b, spec=False) for _, b in grp])
+            res = together([b for _, b in grp])
+            for (name, _), r, o in zip(grp, ref, res):
+                if view(o) != view(r):
+                    fail(f'{B} at once: {name} differs from the same group with spec off:\n off {view(r)[:4]}\n '
+                         f'on  {view(o)[:4]}')
+                if view(o) != alone[name]:
+                    print(f'  note: {B} at once: {name} differs from itself alone (spec off both)', flush=True)
+            tms = [speed(o)[1] for o in res]
+            print(f'3 B={B} {[n for n, _ in grp]}: identical; verify rounds {[t.get("spec_rounds", 0) for t in tms]}, '
+                  f'plain {[t.get("spec_plain", 0) for t in tms]}', flush=True)
+        br = metrics().get('qwengine_spec_brounds_total', 0) - b0
+        if not br:
+            fail(f'no batched verify round ran with {B} requests at once (QW_BSPEC=0? or they never overlapped)')
+        print(f'3 B={B}: {br:.0f} batched rounds (all clients)', flush=True)
+
+
 def main():
     m0, rounds = metrics(), 0
     print(f'server {URL}: running {m0.get("qwengine_running", 0):.0f}, queue {m0.get("qwengine_queue_depth", 0):.0f}')
@@ -116,24 +160,7 @@ def main():
         fail(f'seeded sampling differs with speculation:\n off {view(off)}\n on  {view(on)}')
     print(f'2 seeded sampling (T 0.8): identical ({view(on)[3]} tokens), {speed(on)[2]:.2f} tokens/step', flush=True)
 
-    res = [None, None]
-
-    def go(i):
-        res[i] = post(dict(PROMPTS['code'], temperature=0, max_tokens=256))
-    th = [threading.Thread(target=go, args=(i,)) for i in range(2)]
-    for t in th:
-        t.start()
-    for t in th:
-        t.join()
-    tms = [speed(r)[1] for r in res]
-    detail = ', '.join(f'{t.get("spec_plain", 0)} plain / {t.get("spec_rounds", 0)} verify' for t in tms)
-    if all(t.get('spec_rounds', 0) and t.get('spec_plain', 0) <= 1 for t in tms):
-        # with QW_MAX_BATCH=1 the server runs them one after the other, so each speculates alone
-        print(f'3 two at once: both done, decoded one after the other (QW_MAX_BATCH=1?): {detail}', flush=True)
-    elif any(t.get('spec_plain', 0) == 0 for t in tms):
-        fail(f'2 concurrent requests but a request never ran a plain step: {detail}')
-    else:
-        print(f'3 two at once: both done, batched steps ran plain: {detail}', flush=True)
+    step3()
 
     host = {'json_schema greedy': dict(JSON, temperature=0),
             'json_schema seeded T0.8': dict(JSON, temperature=0.8, top_p=0.95, seed=7),

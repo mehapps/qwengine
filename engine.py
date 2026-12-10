@@ -792,6 +792,8 @@ class Engine:
                     toks = [1000 + i for i in range(n)]
                     self.dec.verify(0, toks, sp)
                     self.dec.commit(0, toks, 1)
+            _, x, _ = self.dec.verify(0, [1000, 1001], sp, commit=True)  # (spec's verify: the device count's compile)
+            self.dec.commit(0, [1000, 1001], 2 if x[0] == 1001 else 1)
             # min_tokens ban / grammar mask / logprobs / mask + logprobs variants of the step and every verify width,
             # greedy and sampled (each a graph of its own: ~70 ms to capture, more than a short json reply decodes in)
             ones = torch.full((self.dec.bits_h.shape[1],), -1, dtype=torch.int32)
@@ -803,12 +805,48 @@ class Engine:
                         self.dec.verify(0, toks, g + tail, [ones] * n if masked else None)
                         self.dec.commit(0, toks, 1)
             self.finish(r)
-            df = self.spec.df  # the drafter round's CUDA graphs (greedy, sampled)
+            df = self.spec.df  # the drafter round's CUDA graphs (greedy, sampled; dflash2 adds each full-head twin)
             if df.graph:
                 df.draft(df.state(), 1000, 7, 0.0)
                 df.draft(df.state(), 1000, 7, 0.7, noise=(0, 1))
+            if self.spec.bspec:
+                self._warm_bspec(ones)
         self._unpark(list(self.parked), disk=False)
         return time.time() - t0
+
+    def _warm_bspec(self, ones):
+        """Batched speculation (2..4 requests): the multi-verify + commit graphs of every allowed (B, n) at the short
+        indexer bucket, greedy / sampled / greedy with one grammar-masked sequence, the plain batched steps (greedy /
+        sampled) and the batched drafter rounds. Rarer variants (ban, logprobs, penalties, long context) are captured on first use."""
+        rs = []
+        for b in range(min(4, self.slots)):  # distinct 37-token prompts; each commit advances pos 1 (one page)
+            r = self.request(None, max_tokens=64, prompt_ids=[2000 + 50 * b + i for i in range(37)], temperature=0,
+                             spec=False)
+            self.start(r)
+            while not self.prefill_chunk(r):
+                pass
+            self.to_decode(r, b)
+            rs.append(r)
+        g, s = (0.0, 1.0, 0, 0.0, 1.0, 0.0, 0.0, 0), (0.7, 0.9, 0, 0.0, 1.0, 0.0, 0.0, 0)
+        for B, ns in model.BSPEC_WIDTHS.items():
+            if B > len(rs):
+                continue
+            for n in ns:
+                toks = [1000 + i for i in range(n)]
+                for sp, masked in ((g, False), (s, False), (g, True)):
+                    self.dec.verify_multi([(b, toks, sp, [ones] * n if masked and b == 0 else None)
+                                           for b in range(B)], n)
+                    self.dec.commit_multi([1] * B, [False] * B)
+        for B in range(2, len(rs) + 1):  # plain batched steps (no width pays or fits; a B = 4 capture: 250 MB spike)
+            for sp in (g, s):
+                self.dec.step([(b, 1000, sp) for b in range(B)])
+        df = self.spec.df
+        if df.graph:  # (dflash2._capture_all also captures each key's full-head twin: a wide request's rounds)
+            for L in range(2, len(rs) + 1):
+                df.draft_batch([df.state() for _ in range(L)], [1000] * L, [0.0] * L, [None] * L)
+                df.draft_batch([df.state() for _ in range(L)], [1000] * L, [0.7] * L, [(0, 1)] * L)
+        for r in rs:
+            self.finish(r)
 
     def generate(self, messages=None, **kw):
         """One request through the step functions (tests, tools). -> (deltas [(kind, value...)], Request)."""

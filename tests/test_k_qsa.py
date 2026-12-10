@@ -394,6 +394,29 @@ def test_fused_select_adversarial_scores():
                 assert not t.any(), (name, ng)
 
 
+def test_select_mixed_lengths_shared_bucket():
+    """A verify batch scans the bucket of its longest sequence: rows with fewer finished groups than the bucket (fewer
+    blocks than the grid, below and past the 16-block slice-zeroing switch) == select_ref and == the sequence alone
+    with its own bucket; the histograms are left zeroed."""
+    gen = torch.Generator().manual_seed(8)
+    W, pool = weights(gen), make_pool(pages=257)
+    tbl = torch.stack([torch.arange(1, 257), torch.arange(256, 0, -1), torch.arange(1, 257)])
+    for P0, n, ng in (([65530 - 4, 3000, 9000], 4, 16384), ([16000, 1000], 5, 4096)):
+        B = len(P0)
+        P0 = torch.tensor(P0, dtype=torch.int32)
+        iq = torch.randn(B * n, 512, generator=gen).bfloat16()
+        cos, sin = torch.rand(B * n, 64, generator=gen), torch.rand(B * n, 64, generator=gen)
+        got = qsa.select(iq, cos, sin, W, pool, LAYER, tbl[:B], P0, n, ng=ng)
+        assert torch.equal(got, qsa.select_ref(iq, cos, sin, W, pool, LAYER, tbl[:B], P0, n, ng=ng)), (P0, n)
+        for t in qsa._scratch(torch.device('cpu'), 1)[:4]:
+            assert not t.any()
+        for b in range(B):
+            own = max(1024, 1 << ((int(P0[b]) + n) // 4 - 1).bit_length())
+            r = slice(b * n, b * n + n)
+            assert torch.equal(got[r], qsa.select(iq[r], cos[r], sin[r], W, pool, LAYER, tbl[b:b + 1], P0[b:b + 1], n,
+                                                  ng=own)), (b, own)
+
+
 def test_prefill_select_matches_ref():
     """select_prefill (sampled bound, candidate pass, radix select) == select_ref bit for bit: random scores, rows with
     <= 512 finished groups, a small candidate cap (overflow retries), several waves, ties (zero scores, equal keys)."""

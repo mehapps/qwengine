@@ -5,6 +5,7 @@ Run: PATH=$PWD/.venv/bin:$PATH python server.py   (env: QW_HOST, QW_PORT, QW_SER
 turns speculative decoding off for one request)"""
 import asyncio
 import base64
+import gc
 import heapq
 import itertools
 import json
@@ -37,6 +38,7 @@ MIX_CHUNK = int(os.environ.get('QW_MIX_CHUNK', 2048))  # prefill chunk while dec
 SHORT_FIRST = os.environ.get('QW_SHORT_FIRST', '1') == '1'
 SHORT_MAX = int(os.environ.get('QW_SHORT_MAX', 16384))
 SHORT_MIX = int(os.environ.get('QW_SHORT_MIX', 8192))
+SLOW_S = float(os.environ.get('QW_SLOW_STEP_S', 0.25))  # a decode step this long is logged (graphs it captured)
 PRIORITY = os.environ.get('QW_PRIORITY', '0') == '1'  # 0 (default): ignore request priority, all served in arrival order
 app = FastAPI()
 eng = None
@@ -46,7 +48,7 @@ M = dict(requests=0, preemptions=0, prompt_tokens=0, cached_tokens=0, completion
          # turn-latency breakdown (timing only; per request too, body `timings: true`, see _instrument / timings()):
          tokenize_s=0.0, queue_s=0.0, start_s=0.0, restore_s=0.0, disk_lookup_s=0.0, disk_state=0, disk_pages=0,
          disk_page_s=0.0, prefill_chunk_s=0.0, sync_write_s=0.0, sync_writes=0, decoder_allocs=0, decoder_alloc_s=0.0, solo_starts=0,
-         short_preemptions=0,
+         short_preemptions=0, slow_steps=0,
          last_ttft_s=0.0, last_queue_s=0.0, last_restore_s=0.0)
 _cur = None  # the request whose engine call runs on the scheduler thread now (timing attribution), else None
 
@@ -96,6 +98,12 @@ def _instrument(eng):
     if bd is not None:
         _wrap_bd(bd)
     eng._tm_wrapped = True
+
+
+def _graphs(eng):
+    """The decoder's and the drafter's graph dicts (keys only ever added: insertion order says which are new)."""
+    sp = getattr(eng, 'spec', None)
+    return [getattr(getattr(eng, 'dec', None), 'graphs', {}), getattr(getattr(sp, 'df', None), 'graphs', {})]
 
 
 def _wrap_bd(bd):
@@ -434,6 +442,7 @@ class Scheduler:
         t0 = time.time()
         # this step's deltas wake the loop after the next launch (or the next release); only the Decoder flushes
         Outbox.hold = getattr(self.eng, 'dec', None) is not None
+        g0 = [len(g) for g in _graphs(self.eng)]
         try:
             self.eng.decode_step(dec)
         except Exception as e:  # (OutOfMemory: the whole batch fails with 503)
@@ -442,6 +451,12 @@ class Scheduler:
             Outbox.release()
             return
         dt = time.time() - t0
+        if dt > SLOW_S:  # (a mid-serving graph capture / kernel compile stalls every request in the batch)
+            M['slow_steps'] += 1
+            new = [list(g)[n:] if len(g) >= n else '(cleared)' for g, n in zip(_graphs(self.eng), g0)]
+            if M['slow_steps'] <= 100 or new != [[], []]:  # (sustained slowness: the counter, not a line per step)
+                print(f'slow decode step {dt:.2f} s, batch {len(dec)}; graphs captured: decoder {new[0]}, '
+                      f'drafter {new[1]}', flush=True)
         for r in dec:  # a slow step = graph capture after a decoder re-alloc, a spill, ...
             tm = _tm(r)
             tm['step_max_s'] = max(tm.get('step_max_s', 0.0), dt)
@@ -542,6 +557,7 @@ def metrics():
         import spec  # the learned cost model (gauges): plain step ms, drafter round and verify fit in plain steps
         g.update(last_spec_plain_ms=1e3 * (eng.spec.t_plain or 0), last_spec_cost_draft=spec.DRF[0],
                  last_spec_cost_fit=spec.FIT[0])
+        g.update(eng.spec.gauges())  # batched speculation (2..4 requests): learned plain / drafter / verify ms per B
     lines = []
     for k, v in g.items():
         kind = 'gauge' if k.startswith('last_') or k in ('queue_depth', 'running', 'batch_size', 'slots',
@@ -1531,6 +1547,8 @@ def main():
             print(f'warm-up done in {M["warmup_seconds"]} s', flush=True)
         except Exception:  # never block serving; the paths warm up on first use instead
             import traceback; traceback.print_exc()
+    gc.collect()  # the startup heap (~0.3M objects: a full collection ~100 ms [m]) out of every later collection
+    gc.freeze()
     eng, sched = e, Scheduler(e)  # (the HTTP server, /health included, starts only after this)
     uvicorn.run(app, host=os.environ.get('QW_HOST', '127.0.0.1'), port=int(os.environ.get('QW_PORT', 30000)), log_level='info')
 
