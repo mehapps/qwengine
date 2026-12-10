@@ -166,7 +166,7 @@ def test_moe_prefill_weights_in_w2_same_bits():
     idx = torch.stack([used[torch.randperm(len(used), generator=gen)[:8]] for _ in range(T)])
     wts = torch.rand(T, 8, generator=gen)
     wts /= wts.sum(-1, keepdim=True)
-    BM, BN13, BN2, BK, nw = moe.cfg(8 * T)
+    BM, BN13, BN2, BK, nw, _ = moe.cfg(8 * T)
     sorted_e, pair = idx.reshape(-1).sort(stable=True)
     n_blk = min(moe.E, 8 * T) + 8 * T // BM
     be, b0, b1 = moe.blocks(sorted_e, BM, n_blk)
