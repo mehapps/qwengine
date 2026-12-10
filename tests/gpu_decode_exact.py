@@ -100,6 +100,10 @@ def exact():
             deltanet.step(r3(qkv[:n], n), r3(ab[:n, :32], n), r3(ab[:n, 32:], n), r3(z[:n], n), W, S, cv, sl, a, nv=nv,
                           hist=True)
             ok_f &= torch.equal(S, states[n - 2][0]) and torch.equal(cv, states[n - 2][1])
+            S, cv = S0.clone(), cv0.clone()  # the commit replay as model.py runs it (no outputs)
+            deltanet.step(r3(qkv[:n], n), r3(ab[:n, :32], n), r3(ab[:n, 32:], n), r3(z[:n], n), W, S, cv, sl, a, nv=nv,
+                          hist=True, out=False)
+            ok_f &= torch.equal(S, states[n - 2][0]) and torch.equal(cv, states[n - 2][1])
         check(f'deltanet.step NV={nv}: verify n = 2..16 == plain steps', ok)
         check(f'deltanet.step NV={nv}: commit(counts) == plain steps (state, conv history)', ok_c)
         check(f'deltanet.step NV={nv}: hist=True == step + commit_hist (decode, commit)', ok_f)

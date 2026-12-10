@@ -175,3 +175,7 @@ def test_step_hist_fused():
                 runs.append((o[0, :2], o[1], st, cv))  # (rows past a sequence's count aren't written)
             assert all(torch.equal(x, y) for x, y in zip(*runs))
             assert not torch.equal(runs[1][3], conv)  # (the history moved)
+            if cnt is not None:  # out=False (the commit replay): same state and history, no outputs
+                st, cv = state.clone(), conv.clone()
+                dn.step(seq(qkv), seq(a), seq(b), seq(z), W, st, cv, slots, counts=cnt, nv=nv, hist=True, out=False)
+                assert torch.equal(st, runs[1][2]) and torch.equal(cv, runs[1][3])
